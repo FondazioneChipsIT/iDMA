@@ -250,6 +250,17 @@ module idma_${identifier} #(
     assign arb_valid[i] = launch_pending_q[i];
 
     // combinational request struct, captured into arb_dma_req_q at launch time
+    // user field: generate-time selection so the wide slice is only
+    // elaborated when UserWidth > 32 (avoids unsigned underflow in the index)
+    logic [UserWidth-1:0] user_field;
+
+    if (UserWidth > 32) begin : gen_user_wide
+      assign user_field = {dma_reg2hw[i].user_high.q, dma_reg2hw[i].user_low.q[UserWidth-33:0]};
+    end else begin : gen_user_narrow
+      assign user_field = dma_reg2hw[i].user_low.q[UserWidth-1:0];
+    end
+
+    // assign request struct
     always_comb begin : proc_hw_req_conv
       // all fields are zero per default
       nxt_dma_req = '0;
@@ -268,11 +279,7 @@ module idma_${identifier} #(
 % endif
 
       // user field
-      if(UserWidth > 32) begin
-        nxt_dma_req${sep}user = {dma_reg2hw[i].user_high.user_high.value, dma_reg2hw[i].user_low.user_low.value[(UserWidth > 32 ? UserWidth-33 : 0):0]};
-      end else begin
-        nxt_dma_req${sep}user = dma_reg2hw[i].user_low.user_low.value;
-      end
+      arb_dma_req[i]${sep}user = user_field;
 
       // Protocols
       nxt_dma_req${sep}opt.src_protocol = idma_pkg::protocol_e'(dma_reg2hw[i].conf.src_protocol.value);
