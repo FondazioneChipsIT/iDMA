@@ -255,9 +255,9 @@ module idma_${identifier} #(
     logic [UserWidth-1:0] user_field;
 
     if (UserWidth > 32) begin : gen_user_wide
-      assign user_field = {dma_reg2hw[i].user_high.q, dma_reg2hw[i].user_low.q[UserWidth-33:0]};
+      assign user_field = {dma_reg2hw[i].user_high.user_high.value, dma_reg2hw[i].user_low.user_low.value[UserWidth-33:0]};
     end else begin : gen_user_narrow
-      assign user_field = dma_reg2hw[i].user_low.q[UserWidth-1:0];
+      assign user_field = dma_reg2hw[i].user_low.user_low.value[UserWidth-1:0];
     end
 
     // assign request struct
@@ -279,7 +279,7 @@ module idma_${identifier} #(
 % endif
 
       // user field
-      arb_dma_req[i]${sep}user = user_field;
+      nxt_dma_req${sep}user = user_field;
 
       // Protocols
       nxt_dma_req${sep}opt.src_protocol = idma_pkg::protocol_e'(dma_reg2hw[i].conf.src_protocol.value);
