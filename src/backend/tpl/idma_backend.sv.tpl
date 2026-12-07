@@ -7,8 +7,9 @@
 // - Tobias Senti <tsenti@ethz.ch>
 
 `include "axi/typedef.svh"
+`include "common_cells/registers.svh"
 `include "idma/guard.svh"
-
+<% route_capable = ('axi' in used_read_protocols) and ('obi' in used_write_protocols) %>
 /// The iDMA backend implements an arbitrary 1D copy engine
 module idma_backend_${name_uniqueifier} #(
     /// Data width
@@ -48,6 +49,11 @@ module idma_backend_${name_uniqueifier} #(
     parameter bit HardwareLegalizer          = 1'b1,
     /// Reject zero-length transfers
     parameter bit RejectZeroTransfers        = 1'b1,
+    /// Route the read data by AXI ID (backends with an AXI read and an OBI write port only):
+    /// AXI to OBI transfers, and AXI to INIT ones (discard), then accept AXI read data in any
+    /// order (`idma_route_axi_obi`).
+    /// Needs the hardware legalizer, no error handling and `$clog2(NumAxInFlight) <= AxiIdWidth`
+    parameter bit RouteReadsById             = 1'b0,
     /// Should the error handler be present?
     parameter idma_pkg::error_cap_e ErrorCap = idma_pkg::NO_ERROR_HANDLING,
     /// Print the info of the FIFO configuration
@@ -377,6 +383,25 @@ _rsp_t ${protocol}_write_rsp_i,
     logic r_chan_valid;
     logic r_chan_ready;
 
+    // legalizer handshake, behind the wait for a change of path (route by ID)
+    logic leg_valid, leg_ready;
+    // read burst: destination address and last burst of the 1D transfer (route by ID)
+    logic [AddrWidth-1:0] r_dst_addr;
+    logic                 r_last;
+    // read burst to the datapath (the ones not routed by ID)
+    logic r_valid_dp;
+    // the last flag store holds a write burst
+    logic w_last_valid;
+% if route_capable:
+
+    // transport layer ports and busy flags, before the router by ID takes the ports over
+    axi_req_t tl_axi_read_req;
+    axi_rsp_t tl_axi_read_rsp;
+    obi_req_t tl_obi_write_req;
+    obi_rsp_t tl_obi_write_rsp;
+    logic     tl_r_dp_busy, tl_w_dp_busy, tl_buffer_busy;
+% endif
+
     //--------------------------------------
     // Reject Zero Length Transfers
     //--------------------------------------
@@ -430,23 +455,26 @@ _rsp_t ${protocol}_write_rsp_i,
             .DataWidth         ( DataWidth         ),
             .AddrWidth         ( AddrWidth         ),
             .Burst_len         ( Burst_len         ),
+            .RouteReadsById    ( RouteReadsById    ),
             .idma_req_t        ( idma_req_t        ),
             .idma_r_req_t      ( idma_r_req_t      ),
             .idma_w_req_t      ( idma_w_req_t      ),
             .idma_mut_tf_t     ( idma_mut_tf_t     ),
             .idma_mut_tf_opt_t ( idma_mut_tf_opt_t )
         ) i_idma_legalizer (
-            .clk_i     ( clk_i             ),
-            .rst_ni    ( rst_ni            ),
-            .req_i     ( idma_req_i        ),
-            .valid_i   ( req_valid         ),
-            .ready_o   ( req_ready_o       ),
-            .r_req_o   ( r_req             ),
-            .w_req_o   ( w_req             ),
-            .r_valid_o ( r_valid           ),
-            .w_valid_o ( w_valid           ),
-            .r_ready_i ( r_ready           ),
-            .w_ready_i ( w_ready           ),
+            .clk_i        ( clk_i             ),
+            .rst_ni       ( rst_ni            ),
+            .req_i        ( idma_req_i        ),
+            .valid_i      ( leg_valid         ),
+            .ready_o      ( leg_ready         ),
+            .r_req_o      ( r_req             ),
+            .w_req_o      ( w_req             ),
+            .r_valid_o    ( r_valid           ),
+            .w_valid_o    ( w_valid           ),
+            .r_ready_i    ( r_ready           ),
+            .r_dst_addr_o ( r_dst_addr        ),
+            .r_last_o     ( r_last            ),
+            .w_ready_i    ( w_ready           ),
             .flush_i   ( legalizer_flush   ),
             .kill_i    ( legalizer_kill    ),
             .r_busy_o  ( busy_o.r_leg_busy ),
@@ -461,11 +489,15 @@ _rsp_t ${protocol}_write_rsp_i,
         ) i_stream_fork (
             .clk_i   ( clk_i                ),
             .rst_ni  ( rst_ni               ),
-            .valid_i ( req_valid            ),
-            .ready_o ( req_ready_o          ),
+            .valid_i ( leg_valid            ),
+            .ready_o ( leg_ready            ),
             .valid_o ( { r_valid, w_valid } ),
             .ready_i ( { r_ready, w_ready } )
         );
+
+        // every request is one burst; no routing by ID without the legalizer
+        assign r_dst_addr = '0;
+        assign r_last     = 1'b1;
 
         // local signal holding the length -> explicitly only doing the computation once
         axi_pkg::len_t len;
@@ -507,7 +539,11 @@ _rsp_t ${protocol}_write_rsp_i,
     end
 
     // data path, meta channels, and last queues have to be ready for the legalizer to be ready
+% if route_capable:
+    // (r_ready: see "Route by ID" below)
+% else:
     assign r_ready = r_dp_req_in_ready & ar_ready;
+% endif
     assign w_ready = w_dp_req_in_ready & aw_ready & w_last_ready;
 
 
@@ -566,8 +602,12 @@ _rsp_t ${protocol}_write_rsp_i,
         // bypass the signals, assign their neutral values
         assign idma_rsp.error     = 1'b0;
         assign idma_rsp.pld       = 1'b0;
+% if route_capable:
+        // idma_rsp.last and rsp_valid: see "Route by ID" below
+% else:
         assign idma_rsp.last      = w_super_last;
         assign rsp_valid          = w_dp_rsp_valid & w_last_burst;
+% endif
         assign eh_req_ready_o     = 1'b0;
         assign legalizer_flush    = 1'b0;
         assign legalizer_kill     = 1'b0;
@@ -608,7 +648,7 @@ _rsp_t ${protocol}_write_rsp_i,
         .flush_i    ( 1'b0                ),
         .usage_o    ( /* NOT CONNECTED */ ),
         .data_i     ( r_req.r_dp_req      ),
-        .valid_i    ( r_valid             ),
+        .valid_i    ( r_valid_dp          ),
         .ready_o    ( r_dp_req_in_ready   ),
         .data_o     ( r_dp_req_out        ),
         .valid_o    ( r_dp_req_out_valid  ),
@@ -655,7 +695,7 @@ _rsp_t ${protocol}_write_rsp_i,
         .rst_ni     ( rst_ni            ),
         .testmode_i ( testmode_i        ),
         .clr_i      ( 1'b0              ),
-        .valid_i    ( r_valid           ),
+        .valid_i    ( r_valid_dp        ),
         .ready_o    ( ar_ready          ),
         .data_i     (\
 % if one_read_port:
@@ -687,7 +727,7 @@ _rsp_t ${protocol}_write_rsp_i,
         .valid_i    ( w_valid & w_ready               ),
         .ready_o    ( w_last_ready                    ),
         .data_o     ( {w_super_last, w_last_burst}    ),
-        .valid_o    ( /* NOT CONNECTED */             ),
+        .valid_o    ( w_last_valid                    ),
         .ready_i    ( w_dp_rsp_valid & w_dp_rsp_ready )
     );
 
@@ -743,6 +783,9 @@ _rsp_t ${protocol}_write_rsp_i,
 % if database[protocol]['passive_req'] == 'true':
         .${protocol}_read_req_i  ( ${protocol}_read_req_i       ),
         .${protocol}_read_rsp_o  ( ${protocol}_read_rsp_o       )\
+% elif route_capable and protocol == 'axi':
+        .${protocol}_read_req_o  ( tl_${protocol}_read_req      ),
+        .${protocol}_read_rsp_i  ( tl_${protocol}_read_rsp      )\
 % else:
         .${protocol}_read_req_o  ( ${protocol}_read_req_o       ),
         .${protocol}_read_rsp_i  ( ${protocol}_read_rsp_i       )\
@@ -750,8 +793,13 @@ _rsp_t ${protocol}_write_rsp_i,
 % endfor
 % for protocol in used_write_protocols:
 ,
+% if route_capable and protocol == 'obi':
+        .${protocol}_write_req_o ( tl_${protocol}_write_req     ),
+        .${protocol}_write_rsp_i ( tl_${protocol}_write_rsp     )\
+% else:
         .${protocol}_write_req_o ( ${protocol}_write_req_o      ),
         .${protocol}_write_rsp_i ( ${protocol}_write_rsp_i      )\
+% endif
 % endfor
 ,
         .r_dp_req_i      ( r_dp_req_out         ),
@@ -773,12 +821,133 @@ _rsp_t ${protocol}_write_rsp_i,
         .aw_valid_i      ( aw_valid_dp          ),
         .aw_ready_o      ( aw_ready_dp          ),
         .dp_poison_i     ( dp_poison            ),
+% if route_capable:
+        .r_dp_busy_o     ( tl_r_dp_busy         ),
+        .w_dp_busy_o     ( tl_w_dp_busy         ),
+        .buffer_busy_o   ( tl_buffer_busy       ),
+% else:
         .r_dp_busy_o     ( busy_o.r_dp_busy     ),
         .w_dp_busy_o     ( busy_o.w_dp_busy     ),
         .buffer_busy_o   ( busy_o.buffer_busy   ),
+% endif
         .r_chan_ready_o  ( r_chan_ready         ),
         .r_chan_valid_o  ( r_chan_valid         )
     );
+
+    //--------------------------------------
+    // Route by ID
+    //--------------------------------------
+% if route_capable:
+    if (RouteReadsById) begin : gen_route
+        // AXI to OBI transfers go through the router: their read data may come back in any order.
+        // So do AXI to INIT transfers, whose data is discarded (the INIT write port is not used).
+        // The two paths complete independently, so a transfer of the other path waits until the
+        // current one is idle: the responses stay in order.
+        logic     req_route, route_mode_q, route_wait, path_idle;
+        logic     route_ready, route_busy, route_rsp_valid, route_rsp_super_last;
+        axi_req_t route_axi_read_req;
+        axi_rsp_t route_axi_read_rsp;
+        obi_req_t route_obi_write_req;
+        obi_rsp_t route_obi_write_rsp;
+
+        assign req_route = (idma_req_i.opt.src_protocol == idma_pkg::AXI) &
+                           (idma_req_i.opt.dst_protocol inside {idma_pkg::OBI\
+% if 'init' in used_write_protocols:
+, idma_pkg::INIT\
+% endif
+});
+
+        assign path_idle = route_mode_q ?
+            (~busy_o.r_leg_busy & ~route_busy) :
+            (~busy_o.r_leg_busy & ~busy_o.w_leg_busy & ~tl_r_dp_busy & ~tl_w_dp_busy &
+             ~tl_buffer_busy & ~w_last_valid);
+
+        // zero-length transfers never reach the legalizer: they do not wait
+        assign route_wait  = (idma_req_i.length != '0) & (req_route != route_mode_q) & ~path_idle;
+        assign leg_valid   = req_valid & ~route_wait;
+        assign req_ready_o = leg_ready & ~route_wait;
+
+        `FFL(route_mode_q, req_route, req_valid & req_ready_o, 1'b0, clk_i, rst_ni)
+
+        // read bursts: to the router or to the datapath
+        assign r_valid_dp = r_valid & ~route_mode_q;
+        assign r_ready    = route_mode_q ? route_ready : (r_dp_req_in_ready & ar_ready);
+
+        idma_route_axi_obi #(
+            .DataWidth        ( DataWidth           ),
+            .AddrWidth        ( AddrWidth           ),
+            .AxiIdWidth       ( AxiIdWidth          ),
+            .NumSlots         ( NumAxInFlight       ),
+            .NumTags          ( NumAxInFlight       ),
+            .read_meta_chan_t ( read_meta_channel_t ),
+            .axi_req_t        ( axi_req_t           ),
+            .axi_rsp_t        ( axi_rsp_t           ),
+            .obi_req_t        ( obi_req_t           ),
+            .obi_rsp_t        ( obi_rsp_t           )
+        ) i_idma_route_axi_obi (
+            .clk_i            ( clk_i                    ),
+            .rst_ni           ( rst_ni                   ),
+            .testmode_i       ( testmode_i               ),
+            .ar_req_i         ( r_req.ar_req             ),
+            .offset_i         ( r_req.r_dp_req.offset    ),
+            .tailer_i         ( r_req.r_dp_req.tailer    ),
+            .dst_addr_i       ( r_dst_addr               ),
+            .last_i           ( r_last                   ),
+% if 'init' in used_write_protocols:
+            .discard_i        ( w_req.w_dp_req.dst_protocol == idma_pkg::INIT ),
+% else:
+            .discard_i        ( 1'b0                     ),
+% endif
+            .super_last_i     ( w_req.super_last         ),
+            .valid_i          ( r_valid & route_mode_q   ),
+            .ready_o          ( route_ready              ),
+            .rsp_valid_o      ( route_rsp_valid          ),
+            .rsp_ready_i      ( rsp_ready                ),
+            .rsp_super_last_o ( route_rsp_super_last     ),
+            .axi_read_req_o   ( route_axi_read_req       ),
+            .axi_read_rsp_i   ( route_axi_read_rsp       ),
+            .obi_write_req_o  ( route_obi_write_req      ),
+            .obi_write_rsp_i  ( route_obi_write_rsp      ),
+            .busy_o           ( route_busy               )
+        );
+
+        // ports: the path of the transfers in flight owns them
+        assign axi_read_req_o      = route_mode_q ? route_axi_read_req  : tl_axi_read_req;
+        assign obi_write_req_o     = route_mode_q ? route_obi_write_req : tl_obi_write_req;
+        assign route_axi_read_rsp  = route_mode_q ? axi_read_rsp_i  : '0;
+        assign route_obi_write_rsp = route_mode_q ? obi_write_rsp_i : '0;
+        assign tl_axi_read_rsp     = route_mode_q ? '0 : axi_read_rsp_i;
+        assign tl_obi_write_rsp    = route_mode_q ? '0 : obi_write_rsp_i;
+
+        // responses: one per 1D transfer, from the path in use
+        assign idma_rsp.last = route_mode_q ? route_rsp_super_last : w_super_last;
+        assign rsp_valid     = route_mode_q ? route_rsp_valid : (w_dp_rsp_valid & w_last_burst);
+
+        assign busy_o.r_dp_busy   = tl_r_dp_busy | route_busy;
+        assign busy_o.w_dp_busy   = tl_w_dp_busy | route_busy;
+        assign busy_o.buffer_busy = tl_buffer_busy;
+
+    end else begin : gen_no_route
+        assign leg_valid          = req_valid;
+        assign req_ready_o        = leg_ready;
+        assign r_valid_dp         = r_valid;
+        assign r_ready            = r_dp_req_in_ready & ar_ready;
+        assign axi_read_req_o     = tl_axi_read_req;
+        assign obi_write_req_o    = tl_obi_write_req;
+        assign tl_axi_read_rsp    = axi_read_rsp_i;
+        assign tl_obi_write_rsp   = obi_write_rsp_i;
+        assign idma_rsp.last      = w_super_last;
+        assign rsp_valid          = w_dp_rsp_valid & w_last_burst;
+        assign busy_o.r_dp_busy   = tl_r_dp_busy;
+        assign busy_o.w_dp_busy   = tl_w_dp_busy;
+        assign busy_o.buffer_busy = tl_buffer_busy;
+    end
+% else:
+    // not available: this backend has no AXI read and OBI write port
+    assign leg_valid   = req_valid;
+    assign req_ready_o = leg_ready;
+    assign r_valid_dp  = r_valid;
+% endif
 
     //--------------------------------------
     // R-AW channel coupler
@@ -934,6 +1103,14 @@ w_req.decouple_aw || (w_req.w_dp_req.dst_protocol inside {\
             $fatal(1, "Parameter BufferDepth has to be >= 12!");
         tf_len_width_max : assert(TFLenWidth <= AddrWidth) else
             $fatal(1, "Parameter TFLenWidth has to be <= AddrWidth!");
+% if route_capable:
+        route_reads_by_id : assert(!RouteReadsById || (HardwareLegalizer &&
+            ErrorCap == idma_pkg::NO_ERROR_HANDLING && $clog2(NumAxInFlight) <= AxiIdWidth)) else
+            $fatal(1, "RouteReadsById needs HardwareLegalizer, no error handling and $clog2(NumAxInFlight) <= AxiIdWidth!");
+% else:
+        route_reads_by_id : assert(!RouteReadsById) else
+            $fatal(1, "RouteReadsById needs an AXI read and an OBI write port!");
+% endif
     end
     )
 

@@ -23,6 +23,9 @@ module idma_legalizer_${name_uniqueifier} #(
     parameter int unsigned AddrWidth       = 32'd24,
     /// Burst Len (for actual burst length do 8 byte * 2^(Burst_len))
     parameter int unsigned Burst_len = 4'd5,
+    /// Route the read data by AXI ID (`idma_route_axi_obi`): an AXI to OBI (or AXI to INIT, discard)
+    /// transfer has no write bursts; each read burst gives its destination address (`r_dst_addr_o`)
+    parameter bit RouteReadsById     = 1'b0,
     /// 1D iDMA request type:
     /// - `length`: the length of the transfer in bytes
     /// - `*_addr`: the source / target byte addresses of the transfer
@@ -55,6 +58,10 @@ module idma_legalizer_${name_uniqueifier} #(
     output logic r_valid_o,
     /// Read request ready
     input  logic r_ready_i,
+    /// Read request: destination address of its first byte (`RouteReadsById` only, else '0)
+    output logic [AddrWidth-1:0] r_dst_addr_o,
+    /// Read request: last read burst of the 1D transfer
+    output logic r_last_o,
 
     /// Write request; contains datapath and meta information
     output idma_w_req_t w_req_o,
@@ -139,6 +146,8 @@ ${database[p]['max_beats_per_burst']} * StrbWidth > ${database[p]['page_size']}\
     // state: internally hold one transfer, this is mutated
     idma_mut_tf_t     r_tf_d,   r_tf_q;
     idma_mut_tf_t     w_tf_d,   w_tf_q;
+    // what the write machine loads (w_tf_d, or empty for a transfer routed by ID)
+    idma_mut_tf_t     w_tf_load;
     idma_mut_tf_opt_t opt_tf_d, opt_tf_q;
 
     // enable signals for next mutable transfer storage
@@ -607,6 +616,36 @@ ${database[protocol]['legalizer_write_data_path']}
     assign r_busy_o = r_tf_q.valid;
     assign w_busy_o = w_tf_q.valid;
 
+    // last read burst in generic 1D transfer?
+    assign r_last_o = r_done;
+
+
+    //--------------------------------------
+    // Route by ID
+    //--------------------------------------
+    // An AXI to OBI transfer, or an AXI to INIT one (the data is discarded), loads an empty write
+    // machine: it emits no write bursts and is done.
+    // The base addresses stay loaded, to give each read burst its destination.
+    if (RouteReadsById) begin : gen_route
+        always_comb begin : proc_w_tf_load
+            w_tf_load = w_tf_d;
+            if (ready_o & valid_i &
+                (req_i.opt.src_protocol == idma_pkg::AXI) &
+                (req_i.opt.dst_protocol inside {idma_pkg::OBI\
+% if 'init' in used_write_protocols:
+, idma_pkg::INIT\
+% endif
+})) begin
+                w_tf_load.length = '0;
+                w_tf_load.valid  = 1'b0;
+            end
+        end
+        assign r_dst_addr_o = w_tf_q.base_addr + (r_tf_q.addr - r_tf_q.base_addr);
+    end else begin : gen_no_route
+        assign w_tf_load    = w_tf_d;
+        assign r_dst_addr_o = '0;
+    end
+
 
     //--------------------------------------
     // Flow Control
@@ -663,7 +702,7 @@ ${database[protocol]['legalizer_write_data_path']}
     //--------------------------------------
     `FF (opt_tf_q, opt_tf_d,           '0, clk_i, rst_ni)
     `FFL(r_tf_q,   r_tf_d,   r_tf_ena, '0, clk_i, rst_ni)
-    `FFL(w_tf_q,   w_tf_d,   w_tf_ena, '0, clk_i, rst_ni)
+    `FFL(w_tf_q,   w_tf_load, w_tf_ena, '0, clk_i, rst_ni)
 
 
     //--------------------------------------
