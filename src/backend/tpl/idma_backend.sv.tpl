@@ -1477,11 +1477,19 @@ _rsp_t ${protocol}_write_rsp_i,
         // Write regions: the AXI writes of a transfer whose destination is in region r carry the
         // AXI ID r. A region answers its own B in order, the regions not in order with each other.
         // The W data follows the AW order, so the datapath stays as it is; only the completion
-        // changes. Each region has its own last-flag store, pushed with the write bursts of its
-        // transfers and popped by the B of its ID (the INIT writes, region 0, keep their order).
-        // A region completes its transfers in order: it counts them, and a queue of the region of
+        // changes. Each lane has its own last-flag store, pushed with the write bursts of its
+        // transfers and popped by their responses: lane r < NumWriteRegions by the B of ID r,
+        // lane OtherLane by the responses of the other write ports (e.g. INIT), which answer in
+        // their own order. The transport layer passes the responses on in the order of the
+        // protocols of the bursts, but takes any B for an AXI turn, so a response of another port
+        // can overtake an older AXI write: it must not pop an AXI lane. A one-bit queue of the
+        // protocol of each burst, popped by each response, tells the two apart.
+        // A lane completes its transfers in order: it counts them, and a queue of the lane of
         // each transfer, in launch order, reports them in launch order.
-        localparam int unsigned LaneWidth  = cf_math_pkg::idx_width(NumWriteRegions);
+        localparam bit          HasOtherWrites = 1'b${'1' if len(used_write_protocols) > 1 else '0'};
+        localparam int unsigned NumLanes   = NumWriteRegions + 32'(HasOtherWrites);
+        localparam int unsigned OtherLane  = NumWriteRegions;   // used if HasOtherWrites
+        localparam int unsigned LaneWidth  = cf_math_pkg::idx_width(NumLanes);
         localparam int unsigned OrderDepth = MetaFifoDepth;
         localparam int unsigned CntWidth   = $clog2(OrderDepth + 1);
         typedef logic [LaneWidth-1:0] lane_t;
@@ -1499,14 +1507,17 @@ _rsp_t ${protocol}_write_rsp_i,
 
         lane_t lane_d, lane_q, head_lane, rsp_lane;
         logic  order_full, order_empty, order_push, order_pop, head_super_last;
-        logic  [NumWriteRegions-1:0] ln_last_ready, ln_done;
-        cnt_t  [NumWriteRegions-1:0] done_cnt_d, done_cnt_q;
+        logic  rsp_is_axi, proto_full, proto_empty, burst_push;
+        logic  [NumLanes-1:0] ln_last_ready, ln_done;
+        cnt_t  [NumLanes-1:0] done_cnt_d, done_cnt_q;
 
         //--------------------------------------
-        // Transfers: region and launch order
+        // Transfers: lane and launch order
         //--------------------------------------
+        // AXI destination: its region; any other write port: OtherLane
         assign lane_d = (idma_req_i.opt.dst_protocol == idma_pkg::AXI) ?
-                        region_of(idma_req_i.dst_addr) : '0;
+                        region_of(idma_req_i.dst_addr) :
+                        (HasOtherWrites ? lane_t'(OtherLane) : '0);
 
         // a transfer is taken when its region can be queued in the launch order
         assign leg_valid   = req_valid & ~order_full;
@@ -1539,7 +1550,7 @@ _rsp_t ${protocol}_write_rsp_i,
         assign order_pop     = rsp_valid & rsp_ready;
 
         always_comb begin : proc_done_cnt
-            for (int unsigned l = 0; l < NumWriteRegions; l++) begin
+            for (int unsigned l = 0; l < NumLanes; l++) begin
                 done_cnt_d[l] = done_cnt_q[l] + cnt_t'(ln_done[l]) -
                                 cnt_t'(order_pop & (head_lane == lane_t'(l)));
             end
@@ -1558,20 +1569,49 @@ _rsp_t ${protocol}_write_rsp_i,
             end
         end
 
-        // a write response belongs to the region its ID names (0 for the INIT writes)
-        assign rsp_lane = lane_t'(w_dp_rsp.id);
+        // a write burst leaves the legalizer
+        assign burst_push = w_valid & w_ready;
+
+        // protocol of each burst, in the order of the transport layer: tells whether the next
+        // response is a B (AXI) or the response of another write port
+        if (HasOtherWrites) begin : gen_proto_order
+            fifo_v3 #(
+                .FALL_THROUGH ( 1'b0          ),
+                .DEPTH        ( MetaFifoDepth ),
+                .dtype        ( logic         )
+            ) i_proto_order (
+                .clk_i      ( clk_i                                                  ),
+                .rst_ni     ( rst_ni                                                 ),
+                .flush_i    ( 1'b0                                                   ),
+                .testmode_i ( testmode_i                                             ),
+                .full_o     ( proto_full                                             ),
+                .empty_o    ( proto_empty                                            ),
+                .usage_o    ( /* NOT CONNECTED */                                    ),
+                .data_i     ( w_req.w_dp_req.dst_protocol == idma_pkg::AXI           ),
+                .push_i     ( burst_push                                             ),
+                .data_o     ( rsp_is_axi                                             ),
+                .pop_i      ( w_dp_rsp_valid                                         )
+            );
+        end else begin : gen_no_proto_order
+            assign proto_full  = 1'b0;
+            assign proto_empty = 1'b0;
+            assign rsp_is_axi  = 1'b1;
+        end
+
+        // a B belongs to the region its ID names; a response of another port to OtherLane
+        assign rsp_lane = rsp_is_axi ? lane_t'(w_dp_rsp.id) : lane_t'(OtherLane);
 
         // write responses: always taken (counted in done_cnt_q)
         assign w_dp_rsp_ready = 1'b1;
 
-        // region 0: the last-flag store above
-        assign w_last_push      = w_valid & w_ready & (lane_q == '0);
+        // lane 0 (region 0): the last-flag store above
+        assign w_last_push      = burst_push & (lane_q == '0);
         assign w_last_pop       = w_dp_rsp_valid & (rsp_lane == '0);
         assign ln_last_ready[0] = w_last_ready;
         assign ln_done[0]       = w_last_pop & w_last_burst;
 
-        // regions 1 and up
-        for (genvar l = 1; l < NumWriteRegions; l++) begin : gen_lane
+        // lanes 1 and up: regions 1 and up, then OtherLane
+        for (genvar l = 1; l < NumLanes; l++) begin : gen_lane
             logic last_burst_l;
             assign ln_done[l] = w_dp_rsp_valid & (rsp_lane == lane_t'(l)) & last_burst_l;
 
@@ -1586,7 +1626,7 @@ _rsp_t ${protocol}_write_rsp_i,
                 .flush_i    ( 1'b0                                       ),
                 .usage_o    ( /* NOT CONNECTED */                        ),
                 .data_i     ( w_req.last                                 ),
-                .valid_i    ( w_valid & w_ready & (lane_q == lane_t'(l)) ),
+                .valid_i    ( burst_push & (lane_q == lane_t'(l))        ),
                 .ready_o    ( ln_last_ready[l]                           ),
                 .data_o     ( last_burst_l                               ),
                 .valid_o    ( /* NOT CONNECTED */                        ),
@@ -1595,7 +1635,7 @@ _rsp_t ${protocol}_write_rsp_i,
         end
 
         // the legalizer only offers a write burst when its queues are ready
-        assign w_ready = w_dp_req_in_ready & aw_ready & ln_last_ready[lane_q];
+        assign w_ready = w_dp_req_in_ready & aw_ready & ln_last_ready[lane_q] & ~proto_full;
 
         assign busy_o.r_dp_busy   = tl_r_dp_busy;
         assign busy_o.w_dp_busy   = tl_w_dp_busy | ~order_empty;
@@ -1612,10 +1652,14 @@ _rsp_t ${protocol}_write_rsp_i,
             (region_of(idma_req_i.dst_addr) ==
              region_of(idma_req_i.dst_addr + addr_t'(idma_req_i.length) - addr_t'(1))))
             else $error("A transfer writes across a write region boundary!");
-        // every write response names a region
+        // every B names a region
         b_id_in_range : assert property (@(posedge clk_i) disable iff (!rst_ni)
-            w_dp_rsp_valid |-> (w_dp_rsp.id < NumWriteRegions))
+            (w_dp_rsp_valid & rsp_is_axi) |-> (w_dp_rsp.id < NumWriteRegions))
             else $error("A write response with an ID that names no write region!");
+        // every response answers a burst the protocol queue knows
+        rsp_has_burst : assert property (@(posedge clk_i) disable iff (!rst_ni)
+            w_dp_rsp_valid |-> ~proto_empty)
+            else $error("A write response without a write burst in the protocol queue!");
         )
 
     end else begin : gen_one_write_lane
