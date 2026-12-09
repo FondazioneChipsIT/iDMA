@@ -9,7 +9,8 @@
 `include "axi/typedef.svh"
 `include "common_cells/registers.svh"
 `include "idma/guard.svh"
-<% route_capable = ('axi' in used_read_protocols) and ('obi' in used_write_protocols) %>
+<% region_capable = ('axi' in used_read_protocols) and ('obi' in used_write_protocols) %>
+<% wregion_capable = ('axi' in used_write_protocols) and not region_capable %>
 /// The iDMA backend implements an arbitrary 1D copy engine
 module idma_backend_${name_uniqueifier} #(
     /// Data width
@@ -49,11 +50,30 @@ module idma_backend_${name_uniqueifier} #(
     parameter bit HardwareLegalizer          = 1'b1,
     /// Reject zero-length transfers
     parameter bit RejectZeroTransfers        = 1'b1,
-    /// Route the read data by AXI ID (backends with an AXI read and an OBI write port only):
-    /// AXI to OBI transfers, and AXI to INIT ones (discard), then accept AXI read data in any
-    /// order (`idma_route_axi_obi`).
-    /// Needs the hardware legalizer, no error handling and `$clog2(NumAxInFlight) <= AxiIdWidth`
-    parameter bit RouteReadsById             = 1'b0,
+    /// Read regions (backends with an AXI read and an OBI write port only). The AXI reads of a
+    /// transfer whose source is in region r carry the AXI ID r, and their data goes through lane r
+    /// of the datapath (its own request queues, buffer and write side), so the regions may answer
+    /// in any order with respect to each other. Each region must return its own reads in order.
+    /// Transfers that read through OBI or INIT go through lane 0. 1: no regions, one lane.
+    /// Needs the hardware legalizer, no error handling, no R-AW coupler and
+    /// `$clog2(NumReadRegions) <= AxiIdWidth`. A transfer must not cross a region boundary.
+    parameter int unsigned NumReadRegions    = 32'd1,
+    /// Region r > 0 holds the addresses `ReadRegionStart[r] <= addr < ReadRegionEnd[r]`; region 0
+    /// every other address (entry 0 is not used)
+    parameter logic [NumReadRegions-1:0][AddrWidth-1:0] ReadRegionStart = '0,
+    parameter logic [NumReadRegions-1:0][AddrWidth-1:0] ReadRegionEnd   = '0,
+    /// Write regions (backends with an AXI write port and no read regions). The AXI writes of a
+    /// transfer whose destination is in region r carry the AXI ID r, and their B responses
+    /// complete the transfer through a last-flag store of their own, so the regions may answer
+    /// B in any order with respect to each other. Each region must answer its own B in order.
+    /// The datapath is shared: the W data follows the AW order. 1: no regions.
+    /// Needs the hardware legalizer, no error handling, no R-AW coupler and
+    /// `$clog2(NumWriteRegions) <= AxiIdWidth`. A transfer must not cross a region boundary.
+    parameter int unsigned NumWriteRegions   = 32'd1,
+    /// Region r > 0 holds the addresses `WriteRegionStart[r] <= addr < WriteRegionEnd[r]`;
+    /// region 0 every other address (entry 0 is not used)
+    parameter logic [NumWriteRegions-1:0][AddrWidth-1:0] WriteRegionStart = '0,
+    parameter logic [NumWriteRegions-1:0][AddrWidth-1:0] WriteRegionEnd   = '0,
     /// Should the error handler be present?
     parameter idma_pkg::error_cap_e ErrorCap = idma_pkg::NO_ERROR_HANDLING,
     /// Print the info of the FIFO configuration
@@ -244,9 +264,11 @@ _rsp_t ${protocol}_write_rsp_i,
     /// The datapath write response type provides feedback from the write part of the datapath:
     /// - `resp`: The response from the B channel of the AXI4 manager interface
     /// - `user`: The user field from the B channel of the AXI4 manager interface
+    /// - `id`: The ID from the B channel of the AXI4 manager interface (0 for other protocols)
     typedef struct packed {
         axi_pkg::resp_t resp;
         user_t          user;
+        id_t            id;
     } w_dp_rsp_t;
 
     /// The iDMA read request bundles an `AR` type and a datapath read response type together.
@@ -383,22 +405,38 @@ _rsp_t ${protocol}_write_rsp_i,
     logic r_chan_valid;
     logic r_chan_ready;
 
-    // legalizer handshake, behind the wait for a change of path (route by ID)
+    // legalizer handshake (read regions: behind the queue of the launch order)
     logic leg_valid, leg_ready;
-    // read burst: destination address and last burst of the 1D transfer (route by ID)
-    logic [AddrWidth-1:0] r_dst_addr;
-    logic                 r_last;
-    // read burst to the datapath (the ones not routed by ID)
+    // read burst to the datapath (lane 0 when there are read regions)
     logic r_valid_dp;
     // the last flag store holds a write burst
     logic w_last_valid;
-% if route_capable:
+    // read bursts to the AR register; write bursts to the datapath queues and their ready (lane 0
+    // when there are read regions)
+    logic r_valid_ar;
+    logic w_valid_dp, w_ready_dp;
+    // AR of the read bursts (with the region as AXI ID when there are read regions)
+    read_meta_channel_t r_ar_req;
+    // AW of the write bursts (with the region as AXI ID when there are write regions), and the
+    // push and pop of the last-flag store (lane 0 when there are write regions)
+    write_meta_channel_t w_aw_req;
+    logic w_last_push, w_last_pop;
+% if wregion_capable:
 
-    // transport layer ports and busy flags, before the router by ID takes the ports over
+    // transport layer busy flags (completions may still be pending when there are write regions)
+    logic tl_r_dp_busy, tl_w_dp_busy, tl_buffer_busy;
+% endif
+% if region_capable:
+
+    // transport layer ports and busy flags (lane 0 when there are read regions)
     axi_req_t tl_axi_read_req;
     axi_rsp_t tl_axi_read_rsp;
     obi_req_t tl_obi_write_req;
     obi_rsp_t tl_obi_write_rsp;
+% if 'init' in used_write_protocols:
+    init_req_t tl_init_write_req;
+    init_rsp_t tl_init_write_rsp;
+% endif
     logic     tl_r_dp_busy, tl_w_dp_busy, tl_buffer_busy;
 % endif
 
@@ -455,7 +493,6 @@ _rsp_t ${protocol}_write_rsp_i,
             .DataWidth         ( DataWidth         ),
             .AddrWidth         ( AddrWidth         ),
             .Burst_len         ( Burst_len         ),
-            .RouteReadsById    ( RouteReadsById    ),
             .idma_req_t        ( idma_req_t        ),
             .idma_r_req_t      ( idma_r_req_t      ),
             .idma_w_req_t      ( idma_w_req_t      ),
@@ -472,8 +509,6 @@ _rsp_t ${protocol}_write_rsp_i,
             .r_valid_o    ( r_valid           ),
             .w_valid_o    ( w_valid           ),
             .r_ready_i    ( r_ready           ),
-            .r_dst_addr_o ( r_dst_addr        ),
-            .r_last_o     ( r_last            ),
             .w_ready_i    ( w_ready           ),
             .flush_i   ( legalizer_flush   ),
             .kill_i    ( legalizer_kill    ),
@@ -494,10 +529,6 @@ _rsp_t ${protocol}_write_rsp_i,
             .valid_o ( { r_valid, w_valid } ),
             .ready_i ( { r_ready, w_ready } )
         );
-
-        // every request is one burst; no routing by ID without the legalizer
-        assign r_dst_addr = '0;
-        assign r_last     = 1'b1;
 
         // local signal holding the length -> explicitly only doing the computation once
         axi_pkg::len_t len;
@@ -539,12 +570,17 @@ _rsp_t ${protocol}_write_rsp_i,
     end
 
     // data path, meta channels, and last queues have to be ready for the legalizer to be ready
-% if route_capable:
-    // (r_ready: see "Route by ID" below)
+% if region_capable:
+    // (r_ready: see "Read regions" below)
 % else:
     assign r_ready = r_dp_req_in_ready & ar_ready;
 % endif
-    assign w_ready = w_dp_req_in_ready & aw_ready & w_last_ready;
+    assign w_ready_dp = w_dp_req_in_ready & aw_ready & w_last_ready;
+% if region_capable or wregion_capable:
+    // (w_ready: see "Read regions" / "Write regions" below)
+% else:
+    assign w_ready    = w_ready_dp;
+% endif
 
 
     //--------------------------------------
@@ -602,8 +638,8 @@ _rsp_t ${protocol}_write_rsp_i,
         // bypass the signals, assign their neutral values
         assign idma_rsp.error     = 1'b0;
         assign idma_rsp.pld       = 1'b0;
-% if route_capable:
-        // idma_rsp.last and rsp_valid: see "Route by ID" below
+% if region_capable or wregion_capable:
+        // idma_rsp.last and rsp_valid: see "Read regions" / "Write regions" below
 % else:
         assign idma_rsp.last      = w_super_last;
         assign rsp_valid          = w_dp_rsp_valid & w_last_burst;
@@ -613,7 +649,11 @@ _rsp_t ${protocol}_write_rsp_i,
         assign legalizer_kill     = 1'b0;
         assign dp_poison          = 1'b0;
         assign r_dp_rsp_ready     = rsp_ready;
+% if region_capable or wregion_capable:
+        // w_dp_rsp_ready: see "Read regions" / "Write regions" below
+% else:
         assign w_dp_rsp_ready     = rsp_ready;
+% endif
         assign busy_o.eh_fsm_busy = 1'b0;
         assign busy_o.eh_cnt_busy = 1'b0;
 
@@ -666,7 +706,7 @@ _rsp_t ${protocol}_write_rsp_i,
         .flush_i    ( 1'b0                ),
         .usage_o    ( /* NOT CONNECTED */ ),
         .data_i     ( w_req.w_dp_req      ),
-        .valid_i    ( w_valid             ),
+        .valid_i    ( w_valid_dp          ),
         .ready_o    ( w_dp_req_in_ready   ),
         .data_o     ( w_dp_req_out        ),
         .valid_o    ( w_dp_req_out_valid  ),
@@ -678,7 +718,7 @@ _rsp_t ${protocol}_write_rsp_i,
 % if not one_read_port:
     always_comb begin : assign_r_meta_req
         r_meta_req_tagged.src_protocol = r_req.r_dp_req.src_protocol;
-        r_meta_req_tagged.ar_req       = r_req.ar_req;
+        r_meta_req_tagged.ar_req       = r_ar_req;
     end
 % endif
 
@@ -695,11 +735,11 @@ _rsp_t ${protocol}_write_rsp_i,
         .rst_ni     ( rst_ni            ),
         .testmode_i ( testmode_i        ),
         .clr_i      ( 1'b0              ),
-        .valid_i    ( r_valid_dp        ),
+        .valid_i    ( r_valid_ar        ),
         .ready_o    ( ar_ready          ),
         .data_i     (\
 % if one_read_port:
- r_req.ar_req\
+ r_ar_req\
 % else:
  r_meta_req_tagged\
 % endif
@@ -724,11 +764,11 @@ _rsp_t ${protocol}_write_rsp_i,
         .flush_i    ( 1'b0                            ),
         .usage_o    ( /* NOT CONNECTED */             ),
         .data_i     ( {w_req.super_last, w_req.last}  ),
-        .valid_i    ( w_valid & w_ready               ),
+        .valid_i    ( w_last_push                     ),
         .ready_o    ( w_last_ready                    ),
         .data_o     ( {w_super_last, w_last_burst}    ),
         .valid_o    ( w_last_valid                    ),
-        .ready_i    ( w_dp_rsp_valid & w_dp_rsp_ready )
+        .ready_i    ( w_last_pop                      )
     );
 
     //--------------------------------------
@@ -783,7 +823,7 @@ _rsp_t ${protocol}_write_rsp_i,
 % if database[protocol]['passive_req'] == 'true':
         .${protocol}_read_req_i  ( ${protocol}_read_req_i       ),
         .${protocol}_read_rsp_o  ( ${protocol}_read_rsp_o       )\
-% elif route_capable and protocol == 'axi':
+% elif region_capable and protocol == 'axi':
         .${protocol}_read_req_o  ( tl_${protocol}_read_req      ),
         .${protocol}_read_rsp_i  ( tl_${protocol}_read_rsp      )\
 % else:
@@ -793,7 +833,7 @@ _rsp_t ${protocol}_write_rsp_i,
 % endfor
 % for protocol in used_write_protocols:
 ,
-% if route_capable and protocol == 'obi':
+% if region_capable and protocol in ['obi', 'init']:
         .${protocol}_write_req_o ( tl_${protocol}_write_req     ),
         .${protocol}_write_rsp_i ( tl_${protocol}_write_rsp     )\
 % else:
@@ -821,7 +861,7 @@ _rsp_t ${protocol}_write_rsp_i,
         .aw_valid_i      ( aw_valid_dp          ),
         .aw_ready_o      ( aw_ready_dp          ),
         .dp_poison_i     ( dp_poison            ),
-% if route_capable:
+% if region_capable or wregion_capable:
         .r_dp_busy_o     ( tl_r_dp_busy         ),
         .w_dp_busy_o     ( tl_w_dp_busy         ),
         .buffer_busy_o   ( tl_buffer_busy       ),
@@ -835,107 +875,587 @@ _rsp_t ${protocol}_write_rsp_i,
     );
 
     //--------------------------------------
-    // Route by ID
+    // Read regions
     //--------------------------------------
-% if route_capable:
-    if (RouteReadsById) begin : gen_route
-        // AXI to OBI transfers go through the router: their read data may come back in any order.
-        // So do AXI to INIT transfers, whose data is discarded (the INIT write port is not used).
-        // The two paths complete independently, so a transfer of the other path waits until the
-        // current one is idle: the responses stay in order.
-        logic     req_route, route_mode_q, route_wait, path_idle;
-        logic     route_ready, route_busy, route_rsp_valid, route_rsp_super_last;
-        axi_req_t route_axi_read_req;
-        axi_rsp_t route_axi_read_rsp;
-        obi_req_t route_obi_write_req;
-        obi_rsp_t route_obi_write_rsp;
+% if region_capable:
+    if (NumReadRegions > 32'd1) begin : gen_read_regions
+        // Read regions: lane r of the datapath serves the transfers whose AXI source is in region
+        // r, and its reads carry the AXI ID r. A region returns its reads in order, so each lane
+        // is the in-order datapath of the backend: its own request queues, last-flag store,
+        // transport layer (buffer, read and write units). Lane 0 is the datapath above, and also
+        // serves the transfers that read through OBI or INIT. The lanes share:
+        // - the legalizer, which works on one transfer at a time: its bursts go to the lane of the
+        //   transfer (`lane_q`);
+        // - the AR register and the AXI read port: the R beats go to the lane their ID names;
+        // - the OBI and INIT write ports, through an arbiter that keeps a lane until its request
+        //   is taken; the responses come back in that order and go to the lane that wrote.
+        // Completion: a lane completes its transfers in order, the lanes not in order with each
+        // other. Each lane counts its completed transfers, and a queue of the lane of each
+        // transfer, in launch order, reports them in launch order.
+        localparam int unsigned LaneWidth  = cf_math_pkg::idx_width(NumReadRegions);
+        localparam int unsigned OrderDepth = MetaFifoDepth;
+        localparam int unsigned CntWidth   = $clog2(OrderDepth + 1);
+        localparam int unsigned OwnerDepth = NumReadRegions * NumAxInFlight;
+        typedef logic [LaneWidth-1:0] lane_t;
+        typedef logic [CntWidth-1:0]  cnt_t;
 
-        assign req_route = (idma_req_i.opt.src_protocol == idma_pkg::AXI) &
-                           (idma_req_i.opt.dst_protocol inside {idma_pkg::OBI\
+        // region of an address: the first region r > 0 that holds it, else 0
+        function automatic lane_t region_of(addr_t addr);
+            region_of = '0;
+            for (int unsigned r = NumReadRegions - 1; r > 0; r--) begin
+                if ((addr >= ReadRegionStart[r]) && (addr < ReadRegionEnd[r])) begin
+                    region_of = lane_t'(r);
+                end
+            end
+        endfunction
+
+        // lane of the transfer in the legalizer
+        lane_t lane_d, lane_q;
+        logic  order_full, order_empty, order_push, order_pop, head_super_last;
+        lane_t head_lane;
+
+        // per lane: request queues and datapath (index 0: the datapath above)
+        logic      [NumReadRegions-1:0] ln_r_ready, ln_w_ready;
+        logic      [NumReadRegions-1:0] ln_r_dp_busy, ln_w_dp_busy, ln_buffer_busy;
+        logic      [NumReadRegions-1:0] ln_done;
+        cnt_t      [NumReadRegions-1:0] done_cnt_d, done_cnt_q;
+        axi_req_t  [NumReadRegions-1:0] ln_axi_read_req;
+        axi_rsp_t  [NumReadRegions-1:0] ln_axi_read_rsp;
+        obi_req_t  [NumReadRegions-1:0] ln_obi_write_req;
+        obi_rsp_t  [NumReadRegions-1:0] ln_obi_write_rsp;
+% if 'init' in used_write_protocols:
+        init_req_t [NumReadRegions-1:0] ln_init_write_req;
+        init_rsp_t [NumReadRegions-1:0] ln_init_write_rsp;
+% endif
+        lane_t r_lane;
+
+        //--------------------------------------
+        // Transfers: lane and launch order
+        //--------------------------------------
+        assign lane_d = (idma_req_i.opt.src_protocol == idma_pkg::AXI) ?
+                        region_of(idma_req_i.src_addr) : '0;
+
+        // a transfer is taken when its lane can be queued in the launch order
+        assign leg_valid   = req_valid & ~order_full;
+        assign req_ready_o = leg_ready & ~order_full;
+        assign order_push  = leg_valid & leg_ready;
+
+        `FFL(lane_q, lane_d, order_push, '0, clk_i, rst_ni)
+
+        fifo_v3 #(
+            .FALL_THROUGH ( 1'b0                 ),
+            .DEPTH        ( OrderDepth           ),
+            .dtype        ( logic [LaneWidth:0]  )
+        ) i_launch_order (
+            .clk_i      ( clk_i                                  ),
+            .rst_ni     ( rst_ni                                 ),
+            .flush_i    ( 1'b0                                   ),
+            .testmode_i ( testmode_i                             ),
+            .full_o     ( order_full                             ),
+            .empty_o    ( order_empty                            ),
+            .usage_o    ( /* NOT CONNECTED */                    ),
+            .data_i     ( {idma_req_i.opt.last, lane_d}          ),
+            .push_i     ( order_push                             ),
+            .data_o     ( {head_super_last, head_lane}           ),
+            .pop_i      ( order_pop                              )
+        );
+
+        // the oldest transfer is reported once its lane has completed it
+        assign rsp_valid     = ~order_empty & (done_cnt_q[head_lane] != '0);
+        assign idma_rsp.last = head_super_last;
+        assign order_pop     = rsp_valid & rsp_ready;
+
+        always_comb begin : proc_done_cnt
+            for (int unsigned l = 0; l < NumReadRegions; l++) begin
+                done_cnt_d[l] = done_cnt_q[l] + cnt_t'(ln_done[l]) -
+                                cnt_t'(order_pop & (head_lane == lane_t'(l)));
+            end
+        end
+
+        `FF(done_cnt_q, done_cnt_d, '0, clk_i, rst_ni)
+
+        //--------------------------------------
+        // Read and write bursts: to the lane of the transfer
+        //--------------------------------------
+        // the AR of every read burst goes to the AR register, with the region as AXI ID
+        assign r_valid_ar = r_valid;
+        always_comb begin : proc_ar_id
+            r_ar_req = r_req.ar_req;
+            if (r_req.r_dp_req.src_protocol == idma_pkg::AXI) begin
+                r_ar_req.axi.ar_chan.id = id_t'(lane_q);
+            end
+        end
+
+        // lane 0: the datapath above
+        assign r_valid_dp      = r_valid & (lane_q == '0);
+        assign w_valid_dp      = w_valid & (lane_q == '0);
+        assign ln_r_ready[0]   = r_dp_req_in_ready;
+        assign ln_w_ready[0]   = w_ready_dp;
+        assign ln_done[0]      = w_dp_rsp_valid & w_dp_rsp_ready & w_last_burst;
+        assign ln_r_dp_busy[0]   = tl_r_dp_busy;
+        assign ln_w_dp_busy[0]   = tl_w_dp_busy;
+        assign ln_buffer_busy[0] = tl_buffer_busy;
+        assign ln_axi_read_req[0]  = tl_axi_read_req;
+        assign tl_axi_read_rsp     = ln_axi_read_rsp[0];
+        assign ln_obi_write_req[0] = tl_obi_write_req;
+        assign tl_obi_write_rsp    = ln_obi_write_rsp[0];
+% if 'init' in used_write_protocols:
+        assign ln_init_write_req[0] = tl_init_write_req;
+        assign tl_init_write_rsp    = ln_init_write_rsp[0];
+% endif
+
+        // the legalizer only offers a burst when its queues are ready
+        assign r_ready = ar_ready & ln_r_ready[lane_q];
+        assign w_ready = ln_w_ready[lane_q];
+
+        // write responses: always taken (counted in done_cnt_q)
+        assign w_dp_rsp_ready = 1'b1;
+        assign w_aw_req       = w_req.aw_req;
+        assign w_last_push    = w_valid_dp & w_ready_dp;
+        assign w_last_pop     = w_dp_rsp_valid & w_dp_rsp_ready;
+
+        // lanes 1 and up
+        for (genvar l = 1; l < NumReadRegions; l++) begin : gen_lane
+            logic      r_dp_req_in_ready_l, r_dp_req_out_valid_l, r_dp_req_out_ready_l;
+            logic      w_dp_req_in_ready_l, w_dp_req_out_valid_l, w_dp_req_out_ready_l;
+            r_dp_req_t r_dp_req_out_l;
+            w_dp_req_t w_dp_req_out_l;
+            r_dp_rsp_t r_dp_rsp_l;
+            w_dp_rsp_t w_dp_rsp_l;
+            logic      r_dp_rsp_valid_l, w_dp_rsp_valid_l;
+            logic      w_last_ready_l, w_last_valid_l, w_last_burst_l, w_super_last_l;
+            logic      aw_ready_l, aw_valid_dp_l, aw_ready_dp_l;
+            logic      r_chan_valid_l, r_chan_ready_l;
+            logic      w_valid_l;
+% if one_write_port:
+            write_meta_channel_t aw_req_dp_l;
+% else:
+            write_meta_channel_tagged_t aw_req_dp_l;
+% endif
+
+            assign w_valid_l     = w_valid & (lane_q == lane_t'(l));
+            assign ln_r_ready[l] = r_dp_req_in_ready_l;
+            assign ln_w_ready[l] = w_dp_req_in_ready_l & aw_ready_l & w_last_ready_l;
+            assign ln_done[l]    = w_dp_rsp_valid_l & w_last_burst_l;
+
+            stream_fifo_optimal_wrap #(
+                .Depth     ( NumAxInFlight ),
+                .type_t    ( r_dp_req_t    ),
+                .PrintInfo ( PrintFifoInfo )
+            ) i_r_dp_req (
+                .clk_i      ( clk_i                                ),
+                .rst_ni     ( rst_ni                               ),
+                .testmode_i ( testmode_i                           ),
+                .flush_i    ( 1'b0                                 ),
+                .usage_o    ( /* NOT CONNECTED */                  ),
+                .data_i     ( r_req.r_dp_req                       ),
+                .valid_i    ( r_valid & (lane_q == lane_t'(l))     ),
+                .ready_o    ( r_dp_req_in_ready_l                  ),
+                .data_o     ( r_dp_req_out_l                       ),
+                .valid_o    ( r_dp_req_out_valid_l                 ),
+                .ready_i    ( r_dp_req_out_ready_l                 )
+            );
+
+            stream_fifo_optimal_wrap #(
+                .Depth     ( NumAxInFlight ),
+                .type_t    ( w_dp_req_t    ),
+                .PrintInfo ( PrintFifoInfo )
+            ) i_w_dp_req (
+                .clk_i      ( clk_i                ),
+                .rst_ni     ( rst_ni               ),
+                .testmode_i ( testmode_i           ),
+                .flush_i    ( 1'b0                 ),
+                .usage_o    ( /* NOT CONNECTED */  ),
+                .data_i     ( w_req.w_dp_req       ),
+                .valid_i    ( w_valid_l            ),
+                .ready_o    ( w_dp_req_in_ready_l  ),
+                .data_o     ( w_dp_req_out_l       ),
+                .valid_o    ( w_dp_req_out_valid_l ),
+                .ready_i    ( w_dp_req_out_ready_l )
+            );
+
+            stream_fifo_optimal_wrap #(
+                .Depth        ( MetaFifoDepth ),
+                .type_t       ( logic [1:0]   ),
+                .PrintInfo    ( PrintFifoInfo )
+            ) i_w_last (
+                .clk_i      ( clk_i                                ),
+                .rst_ni     ( rst_ni                               ),
+                .testmode_i ( testmode_i                           ),
+                .flush_i    ( 1'b0                                 ),
+                .usage_o    ( /* NOT CONNECTED */                  ),
+                .data_i     ( {w_req.super_last, w_req.last}       ),
+                .valid_i    ( w_valid_l & ln_w_ready[l]            ),
+                .ready_o    ( w_last_ready_l                       ),
+                .data_o     ( {w_super_last_l, w_last_burst_l}     ),
+                .valid_o    ( w_last_valid_l                       ),
+                .ready_i    ( w_dp_rsp_valid_l                     )
+            );
+
+% if combined_aw_and_w:
+            stream_fifo_optimal_wrap #(
+                .Depth        ( 2                    ),
+                .type_t       (\
+    % if one_write_port:
+ write_meta_channel_t ),
+    % else:
+ write_meta_channel_tagged_t ),
+    % endif
+                .PrintInfo    ( PrintFifoInfo        )
+            ) i_aw_fifo (
+                .clk_i,
+                .rst_ni,
+                .testmode_i,
+                .flush_i   ( 1'b0                           ),
+                .usage_o   ( /* NOT CONNECTED */            ),
+                .data_i    ( \
+    % if one_write_port:
+ w_aw_req                  ),
+    % else:
+ w_meta_req_tagged         ),
+    % endif
+                .valid_i   ( w_valid_l && aw_ready_l        ),
+                .ready_o   ( aw_ready_l                     ),
+                .data_o    ( aw_req_dp_l                    ),
+                .valid_o   ( aw_valid_dp_l                  ),
+                .ready_i   ( aw_ready_dp_l && aw_valid_dp_l )
+            );
+% else:
+            fall_through_register #(
+                .T          (\
+    % if one_write_port:
+ write_meta_channel_t        )
+    % else:
+ write_meta_channel_tagged_t )
+    % endif
+            ) i_aw_fall_through_register (
+                .clk_i      ( clk_i             ),
+                .rst_ni     ( rst_ni            ),
+                .testmode_i ( testmode_i        ),
+                .clr_i      ( 1'b0              ),
+                .valid_i    ( w_valid_l         ),
+                .ready_o    ( aw_ready_l        ),
+                .data_i     (\
+    % if one_write_port:
+ w_aw_req          ),
+    % else:
+ w_meta_req_tagged ),
+    % endif
+                .valid_o    ( aw_valid_dp_l     ),
+                .ready_i    ( aw_ready_dp_l     ),
+                .data_o     ( aw_req_dp_l       )
+            );
+% endif
+
+            // the lane's datapath: AXI reads only (the AR goes through lane 0)
+            idma_transport_layer_${name_uniqueifier} #(
+                .NumAxInFlight               ( NumAxInFlight               ),
+                .DataWidth                   ( DataWidth                   ),
+                .BufferDepth                 ( BufferDepth                 ),
+                .MaskInvalidData             ( MaskInvalidData             ),
+                .PrintFifoInfo               ( PrintFifoInfo               ),
+                .r_dp_req_t                  ( r_dp_req_t                  ),
+                .w_dp_req_t                  ( w_dp_req_t                  ),
+                .r_dp_rsp_t                  ( r_dp_rsp_t                  ),
+                .w_dp_rsp_t                  ( w_dp_rsp_t                  ),
+                .write_meta_channel_t        ( write_meta_channel_t        ),
+% if not one_write_port:
+                .write_meta_channel_tagged_t ( write_meta_channel_tagged_t ),
+% endif
+                .read_meta_channel_t         ( read_meta_channel_t         )\
+% if not one_read_port:
+,
+                .read_meta_channel_tagged_t  ( read_meta_channel_tagged_t  )\
+% endif
+% for protocol in used_protocols:
+,
+    % if database[protocol]['read_slave'] == 'true':
+        % if (protocol in used_read_protocols) and (protocol in used_write_protocols):
+                .${protocol}_read_req_t              ( ${protocol}_read_req_t              ),
+                .${protocol}_read_rsp_t              ( ${protocol}_read_rsp_t              ),
+                .${protocol}_write_req_t             ( ${protocol}_write_req_t             ),
+                .${protocol}_write_rsp_t             ( ${protocol}_write_rsp_t             )\
+        % elif protocol in used_read_protocols:
+                .${protocol}_read_req_t              ( ${protocol}_read_req_t              ),
+                .${protocol}_read_rsp_t              ( ${protocol}_read_rsp_t              )\
+        % else:
+                .${protocol}_write_req_t             ( ${protocol}_write_req_t             ),
+                .${protocol}_write_rsp_t             ( ${protocol}_write_rsp_t             )\
+        % endif
+    % else:
+                .${protocol}_req_t                   ( ${protocol}_req_t                   ),
+                .${protocol}_rsp_t                   ( ${protocol}_rsp_t                   )\
+    % endif
+% endfor
+
+            ) i_idma_transport_layer (
+                .clk_i           ( clk_i                )\
+% for protocol in used_read_protocols:
+,
+% if database[protocol]['passive_req'] == 'true':
+                .${protocol}_read_req_i  ( '0                       ),
+                .${protocol}_read_rsp_o  ( /* NOT CONNECTED */      )\
+% elif protocol == 'axi':
+                .${protocol}_read_req_o  ( ln_axi_read_req[l]       ),
+                .${protocol}_read_rsp_i  ( ln_axi_read_rsp[l]       )\
+% else:
+                .${protocol}_read_req_o  ( /* NOT CONNECTED */      ),
+                .${protocol}_read_rsp_i  ( '0                       )\
+% endif
+% endfor
+% for protocol in used_write_protocols:
+,
+% if protocol in ['obi', 'init']:
+                .${protocol}_write_req_o ( ln_${protocol}_write_req[l] ),
+                .${protocol}_write_rsp_i ( ln_${protocol}_write_rsp[l] )\
+% else:
+                .${protocol}_write_req_o ( /* NOT CONNECTED */      ),
+                .${protocol}_write_rsp_i ( '0                       )\
+% endif
+% endfor
+,
+                .rst_ni          ( rst_ni                 ),
+                .testmode_i      ( testmode_i             ),
+                .r_dp_req_i      ( r_dp_req_out_l         ),
+                .r_dp_valid_i    ( r_dp_req_out_valid_l   ),
+                .r_dp_ready_o    ( r_dp_req_out_ready_l   ),
+                .r_dp_rsp_o      ( r_dp_rsp_l             ),
+                .r_dp_valid_o    ( r_dp_rsp_valid_l       ),
+                .r_dp_ready_i    ( 1'b1                   ),
+                .w_dp_req_i      ( w_dp_req_out_l         ),
+                .w_dp_valid_i    ( w_dp_req_out_valid_l   ),
+                .w_dp_ready_o    ( w_dp_req_out_ready_l   ),
+                .w_dp_rsp_o      ( w_dp_rsp_l             ),
+                .w_dp_valid_o    ( w_dp_rsp_valid_l       ),
+                .w_dp_ready_i    ( 1'b1                   ),
+                .ar_req_i        ( '0                     ),
+                .ar_valid_i      ( 1'b0                   ),
+                .ar_ready_o      ( /* NOT CONNECTED */    ),
+                .aw_req_i        ( aw_req_dp_l            ),
+                .aw_valid_i      ( aw_valid_dp_l          ),
+                .aw_ready_o      ( aw_ready_dp_l          ),
+                .dp_poison_i     ( dp_poison              ),
+                .r_dp_busy_o     ( ln_r_dp_busy[l]        ),
+                .w_dp_busy_o     ( ln_w_dp_busy[l]        ),
+                .buffer_busy_o   ( ln_buffer_busy[l]      ),
+                .r_chan_ready_o  ( r_chan_ready_l         ),
+                .r_chan_valid_o  ( r_chan_valid_l         )
+            );
+        end
+
+        //--------------------------------------
+        // AXI read port
+        //--------------------------------------
+        // the AR comes from lane 0; each R beat goes to the lane its ID names
+        assign r_lane = lane_t'(axi_read_rsp_i.r.id);
+
+        always_comb begin : proc_axi_read_port
+            axi_read_req_o         = ln_axi_read_req[0];
+            axi_read_req_o.r_ready = 1'b0;
+            for (int unsigned l = 0; l < NumReadRegions; l++) begin
+                ln_axi_read_rsp[l]         = axi_read_rsp_i;
+                ln_axi_read_rsp[l].r_valid = axi_read_rsp_i.r_valid & (r_lane == lane_t'(l));
+                if (l != 0) begin
+                    ln_axi_read_rsp[l].ar_ready = 1'b0;
+                end
+                if (r_lane == lane_t'(l)) begin
+                    axi_read_req_o.r_ready = ln_axi_read_req[l].r_ready;
+                end
+            end
+        end
+
+        //--------------------------------------
+        // OBI write port
+        //--------------------------------------
+        // one lane at a time, kept until its request is granted (OBI keeps the address phase
+        // stable until gnt); the responses come back in grant order, to the lane that wrote
+        logic  [NumReadRegions-1:0] obi_w_req, obi_w_gnt;
+        obi_req_t obi_w_sel;
+        lane_t    obi_w_idx, obi_rsp_lane;
+        logic     obi_owner_full, obi_owner_empty, obi_w_req_o;
+
+        for (genvar l = 0; l < NumReadRegions; l++) begin : gen_obi_w_req
+            assign obi_w_req[l] = ln_obi_write_req[l].req;
+        end
+
+        rr_arb_tree #(
+            .NumIn     ( NumReadRegions ),
+            .DataType  ( obi_req_t      ),
+            .ExtPrio   ( 1'b0           ),
+            .AxiVldRdy ( 1'b0           ),
+            .LockIn    ( 1'b1           )
+        ) i_obi_write_arb (
+            .clk_i   ( clk_i                 ),
+            .rst_ni  ( rst_ni                ),
+            .flush_i ( 1'b0                  ),
+            .rr_i    ( '0                    ),
+            .req_i   ( obi_w_req             ),
+            .gnt_o   ( obi_w_gnt             ),
+            .data_i  ( ln_obi_write_req      ),
+            .req_o   ( obi_w_req_o           ),
+            .gnt_i   ( obi_write_rsp_i.gnt   ),
+            .data_o  ( obi_w_sel             ),
+            .idx_o   ( obi_w_idx             )
+        );
+
+        fifo_v3 #(
+            .FALL_THROUGH ( 1'b0       ),
+            .DEPTH        ( OwnerDepth ),
+            .dtype        ( lane_t     )
+        ) i_obi_write_owner (
+            .clk_i      ( clk_i                                         ),
+            .rst_ni     ( rst_ni                                        ),
+            .flush_i    ( 1'b0                                          ),
+            .testmode_i ( testmode_i                                    ),
+            .full_o     ( obi_owner_full                                ),
+            .empty_o    ( obi_owner_empty                               ),
+            .usage_o    ( /* NOT CONNECTED */                           ),
+            .data_i     ( obi_w_idx                                     ),
+            .push_i     ( obi_w_req_o & obi_write_rsp_i.gnt             ),
+            .data_o     ( obi_rsp_lane                                  ),
+            .pop_i      ( obi_write_rsp_i.rvalid & obi_write_req_o.rready )
+        );
+
+        always_comb begin : proc_obi_write_port
+            obi_write_req_o        = obi_w_sel;
+            obi_write_req_o.req    = obi_w_req_o;
+            obi_write_req_o.rready = ln_obi_write_req[obi_rsp_lane].rready;
+            for (int unsigned l = 0; l < NumReadRegions; l++) begin
+                ln_obi_write_rsp[l]        = obi_write_rsp_i;
+                ln_obi_write_rsp[l].gnt    = obi_w_gnt[l];
+                ln_obi_write_rsp[l].rvalid = obi_write_rsp_i.rvalid & ~obi_owner_empty &
+                                             (obi_rsp_lane == lane_t'(l));
+            end
+        end
+% if 'init' in used_write_protocols:
+
+        //--------------------------------------
+        // INIT write port (AXI to INIT: data discarded)
+        //--------------------------------------
+        // as the OBI write port: one lane at a time, responses in request order
+        logic  [NumReadRegions-1:0] init_w_req, init_w_gnt;
+        init_req_t init_w_sel;
+        lane_t     init_w_idx, init_rsp_lane;
+        logic      init_owner_full, init_owner_empty, init_w_req_o;
+
+        for (genvar l = 0; l < NumReadRegions; l++) begin : gen_init_w_req
+            assign init_w_req[l] = ln_init_write_req[l].req_valid;
+        end
+
+        rr_arb_tree #(
+            .NumIn     ( NumReadRegions ),
+            .DataType  ( init_req_t     ),
+            .ExtPrio   ( 1'b0           ),
+            .AxiVldRdy ( 1'b0           ),
+            .LockIn    ( 1'b1           )
+        ) i_init_write_arb (
+            .clk_i   ( clk_i                       ),
+            .rst_ni  ( rst_ni                      ),
+            .flush_i ( 1'b0                        ),
+            .rr_i    ( '0                          ),
+            .req_i   ( init_w_req                  ),
+            .gnt_o   ( init_w_gnt                  ),
+            .data_i  ( ln_init_write_req           ),
+            .req_o   ( init_w_req_o                ),
+            .gnt_i   ( init_write_rsp_i.req_ready  ),
+            .data_o  ( init_w_sel                  ),
+            .idx_o   ( init_w_idx                  )
+        );
+
+        fifo_v3 #(
+            .FALL_THROUGH ( 1'b0       ),
+            .DEPTH        ( OwnerDepth ),
+            .dtype        ( lane_t     )
+        ) i_init_write_owner (
+            .clk_i      ( clk_i                                               ),
+            .rst_ni     ( rst_ni                                              ),
+            .flush_i    ( 1'b0                                                ),
+            .testmode_i ( testmode_i                                          ),
+            .full_o     ( init_owner_full                                     ),
+            .empty_o    ( init_owner_empty                                    ),
+            .usage_o    ( /* NOT CONNECTED */                                 ),
+            .data_i     ( init_w_idx                                          ),
+            .push_i     ( init_w_req_o & init_write_rsp_i.req_ready           ),
+            .data_o     ( init_rsp_lane                                       ),
+            .pop_i      ( init_write_rsp_i.rsp_valid & init_write_req_o.rsp_ready )
+        );
+
+        always_comb begin : proc_init_write_port
+            init_write_req_o           = init_w_sel;
+            init_write_req_o.req_valid = init_w_req_o;
+            init_write_req_o.rsp_ready = ln_init_write_req[init_rsp_lane].rsp_ready;
+            for (int unsigned l = 0; l < NumReadRegions; l++) begin
+                ln_init_write_rsp[l]           = init_write_rsp_i;
+                ln_init_write_rsp[l].req_ready = init_w_gnt[l];
+                ln_init_write_rsp[l].rsp_valid = init_write_rsp_i.rsp_valid & ~init_owner_empty &
+                                                 (init_rsp_lane == lane_t'(l));
+            end
+        end
+% endif
+
+        //--------------------------------------
+        // Busy
+        //--------------------------------------
+        assign busy_o.r_dp_busy   = |ln_r_dp_busy;
+        assign busy_o.w_dp_busy   = (|ln_w_dp_busy) | ~order_empty;
+        assign busy_o.buffer_busy = |ln_buffer_busy;
+
+        //--------------------------------------
+        // Assertions
+        //--------------------------------------
+        `IDMA_NONSYNTH_BLOCK(
+        // a transfer reads from one region only
+        transfer_in_one_region : assert property (@(posedge clk_i) disable iff (!rst_ni)
+            (order_push & (idma_req_i.opt.src_protocol == idma_pkg::AXI) &
+             (idma_req_i.length != '0)) |->
+            (region_of(idma_req_i.src_addr) ==
+             region_of(idma_req_i.src_addr + addr_t'(idma_req_i.length) - addr_t'(1))))
+            else $error("A transfer reads across a read region boundary!");
+        // only the write ports the lanes have
+        lane_write_protocol : assert property (@(posedge clk_i) disable iff (!rst_ni)
+            (order_push & (lane_d != '0)) |->
+            (idma_req_i.opt.dst_protocol inside {idma_pkg::OBI\
 % if 'init' in used_write_protocols:
 , idma_pkg::INIT\
 % endif
-});
-
-        assign path_idle = route_mode_q ?
-            (~busy_o.r_leg_busy & ~route_busy) :
-            (~busy_o.r_leg_busy & ~busy_o.w_leg_busy & ~tl_r_dp_busy & ~tl_w_dp_busy &
-             ~tl_buffer_busy & ~w_last_valid);
-
-        // zero-length transfers never reach the legalizer: they do not wait
-        assign route_wait  = (idma_req_i.length != '0) & (req_route != route_mode_q) & ~path_idle;
-        assign leg_valid   = req_valid & ~route_wait;
-        assign req_ready_o = leg_ready & ~route_wait;
-
-        `FFL(route_mode_q, req_route, req_valid & req_ready_o, 1'b0, clk_i, rst_ni)
-
-        // read bursts: to the router or to the datapath
-        assign r_valid_dp = r_valid & ~route_mode_q;
-        assign r_ready    = route_mode_q ? route_ready : (r_dp_req_in_ready & ar_ready);
-
-        idma_route_axi_obi #(
-            .DataWidth        ( DataWidth           ),
-            .AddrWidth        ( AddrWidth           ),
-            .AxiIdWidth       ( AxiIdWidth          ),
-            .NumSlots         ( NumAxInFlight       ),
-            .NumTags          ( NumAxInFlight       ),
-            .read_meta_chan_t ( read_meta_channel_t ),
-            .axi_req_t        ( axi_req_t           ),
-            .axi_rsp_t        ( axi_rsp_t           ),
-            .obi_req_t        ( obi_req_t           ),
-            .obi_rsp_t        ( obi_rsp_t           )
-        ) i_idma_route_axi_obi (
-            .clk_i            ( clk_i                    ),
-            .rst_ni           ( rst_ni                   ),
-            .testmode_i       ( testmode_i               ),
-            .ar_req_i         ( r_req.ar_req             ),
-            .offset_i         ( r_req.r_dp_req.offset    ),
-            .tailer_i         ( r_req.r_dp_req.tailer    ),
-            .dst_addr_i       ( r_dst_addr               ),
-            .last_i           ( r_last                   ),
+}))
+            else $error("A transfer of a read region > 0 must write through OBI or INIT!");
+        // every R beat names a lane
+        r_id_in_range : assert property (@(posedge clk_i) disable iff (!rst_ni)
+            axi_read_rsp_i.r_valid |-> (axi_read_rsp_i.r.id < NumReadRegions))
+            else $error("An R beat with an ID that names no read region!");
+        // the owner queues never overflow
+        obi_owner_room : assert property (@(posedge clk_i) disable iff (!rst_ni)
+            (obi_w_req_o & obi_write_rsp_i.gnt) |-> ~obi_owner_full)
+            else $error("OBI write owner queue overflow!");
 % if 'init' in used_write_protocols:
-            .discard_i        ( w_req.w_dp_req.dst_protocol == idma_pkg::INIT ),
-% else:
-            .discard_i        ( 1'b0                     ),
+        init_owner_room : assert property (@(posedge clk_i) disable iff (!rst_ni)
+            (init_w_req_o & init_write_rsp_i.req_ready) |-> ~init_owner_full)
+            else $error("INIT write owner queue overflow!");
 % endif
-            .super_last_i     ( w_req.super_last         ),
-            .valid_i          ( r_valid & route_mode_q   ),
-            .ready_o          ( route_ready              ),
-            .rsp_valid_o      ( route_rsp_valid          ),
-            .rsp_ready_i      ( rsp_ready                ),
-            .rsp_super_last_o ( route_rsp_super_last     ),
-            .axi_read_req_o   ( route_axi_read_req       ),
-            .axi_read_rsp_i   ( route_axi_read_rsp       ),
-            .obi_write_req_o  ( route_obi_write_req      ),
-            .obi_write_rsp_i  ( route_obi_write_rsp      ),
-            .busy_o           ( route_busy               )
-        );
+        )
 
-        // ports: the path of the transfers in flight owns them
-        assign axi_read_req_o      = route_mode_q ? route_axi_read_req  : tl_axi_read_req;
-        assign obi_write_req_o     = route_mode_q ? route_obi_write_req : tl_obi_write_req;
-        assign route_axi_read_rsp  = route_mode_q ? axi_read_rsp_i  : '0;
-        assign route_obi_write_rsp = route_mode_q ? obi_write_rsp_i : '0;
-        assign tl_axi_read_rsp     = route_mode_q ? '0 : axi_read_rsp_i;
-        assign tl_obi_write_rsp    = route_mode_q ? '0 : obi_write_rsp_i;
-
-        // responses: one per 1D transfer, from the path in use
-        assign idma_rsp.last = route_mode_q ? route_rsp_super_last : w_super_last;
-        assign rsp_valid     = route_mode_q ? route_rsp_valid : (w_dp_rsp_valid & w_last_burst);
-
-        assign busy_o.r_dp_busy   = tl_r_dp_busy | route_busy;
-        assign busy_o.w_dp_busy   = tl_w_dp_busy | route_busy;
-        assign busy_o.buffer_busy = tl_buffer_busy;
-
-    end else begin : gen_no_route
+    end else begin : gen_one_lane
         assign leg_valid          = req_valid;
         assign req_ready_o        = leg_ready;
         assign r_valid_dp         = r_valid;
+        assign r_valid_ar         = r_valid_dp;
+        assign r_ar_req           = r_req.ar_req;
         assign r_ready            = r_dp_req_in_ready & ar_ready;
+        assign w_valid_dp         = w_valid;
+        assign w_ready            = w_ready_dp;
+        assign w_dp_rsp_ready     = rsp_ready;
+        assign w_aw_req           = w_req.aw_req;
+        assign w_last_push        = w_valid_dp & w_ready_dp;
+        assign w_last_pop         = w_dp_rsp_valid & w_dp_rsp_ready;
         assign axi_read_req_o     = tl_axi_read_req;
         assign obi_write_req_o    = tl_obi_write_req;
         assign tl_axi_read_rsp    = axi_read_rsp_i;
         assign tl_obi_write_rsp   = obi_write_rsp_i;
+% if 'init' in used_write_protocols:
+        assign init_write_req_o   = tl_init_write_req;
+        assign tl_init_write_rsp  = init_write_rsp_i;
+% endif
         assign idma_rsp.last      = w_super_last;
         assign rsp_valid          = w_dp_rsp_valid & w_last_burst;
         assign busy_o.r_dp_busy   = tl_r_dp_busy;
@@ -943,10 +1463,183 @@ _rsp_t ${protocol}_write_rsp_i,
         assign busy_o.buffer_busy = tl_buffer_busy;
     end
 % else:
-    // not available: this backend has no AXI read and OBI write port
+    // read regions not available: this backend has no AXI read and OBI write port
+    assign r_valid_dp  = r_valid;
+    assign r_valid_ar  = r_valid_dp;
+    assign r_ar_req    = r_req.ar_req;
+    assign w_valid_dp  = w_valid;
+% if wregion_capable:
+
+    //--------------------------------------
+    // Write regions
+    //--------------------------------------
+    if (NumWriteRegions > 32'd1) begin : gen_write_regions
+        // Write regions: the AXI writes of a transfer whose destination is in region r carry the
+        // AXI ID r. A region answers its own B in order, the regions not in order with each other.
+        // The W data follows the AW order, so the datapath stays as it is; only the completion
+        // changes. Each region has its own last-flag store, pushed with the write bursts of its
+        // transfers and popped by the B of its ID (the INIT writes, region 0, keep their order).
+        // A region completes its transfers in order: it counts them, and a queue of the region of
+        // each transfer, in launch order, reports them in launch order.
+        localparam int unsigned LaneWidth  = cf_math_pkg::idx_width(NumWriteRegions);
+        localparam int unsigned OrderDepth = MetaFifoDepth;
+        localparam int unsigned CntWidth   = $clog2(OrderDepth + 1);
+        typedef logic [LaneWidth-1:0] lane_t;
+        typedef logic [CntWidth-1:0]  cnt_t;
+
+        // region of an address: the first region r > 0 that holds it, else 0
+        function automatic lane_t region_of(addr_t addr);
+            region_of = '0;
+            for (int unsigned r = NumWriteRegions - 1; r > 0; r--) begin
+                if ((addr >= WriteRegionStart[r]) && (addr < WriteRegionEnd[r])) begin
+                    region_of = lane_t'(r);
+                end
+            end
+        endfunction
+
+        lane_t lane_d, lane_q, head_lane, rsp_lane;
+        logic  order_full, order_empty, order_push, order_pop, head_super_last;
+        logic  [NumWriteRegions-1:0] ln_last_ready, ln_done;
+        cnt_t  [NumWriteRegions-1:0] done_cnt_d, done_cnt_q;
+
+        //--------------------------------------
+        // Transfers: region and launch order
+        //--------------------------------------
+        assign lane_d = (idma_req_i.opt.dst_protocol == idma_pkg::AXI) ?
+                        region_of(idma_req_i.dst_addr) : '0;
+
+        // a transfer is taken when its region can be queued in the launch order
+        assign leg_valid   = req_valid & ~order_full;
+        assign req_ready_o = leg_ready & ~order_full;
+        assign order_push  = leg_valid & leg_ready;
+
+        `FFL(lane_q, lane_d, order_push, '0, clk_i, rst_ni)
+
+        fifo_v3 #(
+            .FALL_THROUGH ( 1'b0                ),
+            .DEPTH        ( OrderDepth          ),
+            .dtype        ( logic [LaneWidth:0] )
+        ) i_launch_order (
+            .clk_i      ( clk_i                         ),
+            .rst_ni     ( rst_ni                        ),
+            .flush_i    ( 1'b0                          ),
+            .testmode_i ( testmode_i                    ),
+            .full_o     ( order_full                    ),
+            .empty_o    ( order_empty                   ),
+            .usage_o    ( /* NOT CONNECTED */           ),
+            .data_i     ( {idma_req_i.opt.last, lane_d} ),
+            .push_i     ( order_push                    ),
+            .data_o     ( {head_super_last, head_lane}  ),
+            .pop_i      ( order_pop                     )
+        );
+
+        // the oldest transfer is reported once its region has completed it
+        assign rsp_valid     = ~order_empty & (done_cnt_q[head_lane] != '0);
+        assign idma_rsp.last = head_super_last;
+        assign order_pop     = rsp_valid & rsp_ready;
+
+        always_comb begin : proc_done_cnt
+            for (int unsigned l = 0; l < NumWriteRegions; l++) begin
+                done_cnt_d[l] = done_cnt_q[l] + cnt_t'(ln_done[l]) -
+                                cnt_t'(order_pop & (head_lane == lane_t'(l)));
+            end
+        end
+
+        `FF(done_cnt_q, done_cnt_d, '0, clk_i, rst_ni)
+
+        //--------------------------------------
+        // Write bursts and responses
+        //--------------------------------------
+        // the AW of every AXI write burst carries the region of its transfer as ID
+        always_comb begin : proc_aw_id
+            w_aw_req = w_req.aw_req;
+            if (w_req.w_dp_req.dst_protocol == idma_pkg::AXI) begin
+                w_aw_req.axi.aw_chan.id = id_t'(lane_q);
+            end
+        end
+
+        // a write response belongs to the region its ID names (0 for the INIT writes)
+        assign rsp_lane = lane_t'(w_dp_rsp.id);
+
+        // write responses: always taken (counted in done_cnt_q)
+        assign w_dp_rsp_ready = 1'b1;
+
+        // region 0: the last-flag store above
+        assign w_last_push      = w_valid & w_ready & (lane_q == '0);
+        assign w_last_pop       = w_dp_rsp_valid & (rsp_lane == '0);
+        assign ln_last_ready[0] = w_last_ready;
+        assign ln_done[0]       = w_last_pop & w_last_burst;
+
+        // regions 1 and up
+        for (genvar l = 1; l < NumWriteRegions; l++) begin : gen_lane
+            logic last_burst_l;
+            assign ln_done[l] = w_dp_rsp_valid & (rsp_lane == lane_t'(l)) & last_burst_l;
+
+            stream_fifo_optimal_wrap #(
+                .Depth        ( MetaFifoDepth ),
+                .type_t       ( logic         ),
+                .PrintInfo    ( PrintFifoInfo )
+            ) i_w_last (
+                .clk_i      ( clk_i                                      ),
+                .rst_ni     ( rst_ni                                     ),
+                .testmode_i ( testmode_i                                 ),
+                .flush_i    ( 1'b0                                       ),
+                .usage_o    ( /* NOT CONNECTED */                        ),
+                .data_i     ( w_req.last                                 ),
+                .valid_i    ( w_valid & w_ready & (lane_q == lane_t'(l)) ),
+                .ready_o    ( ln_last_ready[l]                           ),
+                .data_o     ( last_burst_l                               ),
+                .valid_o    ( /* NOT CONNECTED */                        ),
+                .ready_i    ( w_dp_rsp_valid & (rsp_lane == lane_t'(l))  )
+            );
+        end
+
+        // the legalizer only offers a write burst when its queues are ready
+        assign w_ready = w_dp_req_in_ready & aw_ready & ln_last_ready[lane_q];
+
+        assign busy_o.r_dp_busy   = tl_r_dp_busy;
+        assign busy_o.w_dp_busy   = tl_w_dp_busy | ~order_empty;
+        assign busy_o.buffer_busy = tl_buffer_busy;
+
+        //--------------------------------------
+        // Assertions
+        //--------------------------------------
+        `IDMA_NONSYNTH_BLOCK(
+        // a transfer writes into one region only
+        transfer_in_one_region : assert property (@(posedge clk_i) disable iff (!rst_ni)
+            (order_push & (idma_req_i.opt.dst_protocol == idma_pkg::AXI) &
+             (idma_req_i.length != '0)) |->
+            (region_of(idma_req_i.dst_addr) ==
+             region_of(idma_req_i.dst_addr + addr_t'(idma_req_i.length) - addr_t'(1))))
+            else $error("A transfer writes across a write region boundary!");
+        // every write response names a region
+        b_id_in_range : assert property (@(posedge clk_i) disable iff (!rst_ni)
+            w_dp_rsp_valid |-> (w_dp_rsp.id < NumWriteRegions))
+            else $error("A write response with an ID that names no write region!");
+        )
+
+    end else begin : gen_one_write_lane
+        assign leg_valid          = req_valid;
+        assign req_ready_o        = leg_ready;
+        assign w_ready            = w_ready_dp;
+        assign w_dp_rsp_ready     = rsp_ready;
+        assign w_aw_req           = w_req.aw_req;
+        assign w_last_push        = w_valid_dp & w_ready_dp;
+        assign w_last_pop         = w_dp_rsp_valid & w_dp_rsp_ready;
+        assign idma_rsp.last      = w_super_last;
+        assign rsp_valid          = w_dp_rsp_valid & w_last_burst;
+        assign busy_o.r_dp_busy   = tl_r_dp_busy;
+        assign busy_o.w_dp_busy   = tl_w_dp_busy;
+        assign busy_o.buffer_busy = tl_buffer_busy;
+    end
+% else:
+    // write regions not available: this backend has no AXI write port, or has read regions
     assign leg_valid   = req_valid;
     assign req_ready_o = leg_ready;
-    assign r_valid_dp  = r_valid;
+    assign w_aw_req    = w_req.aw_req;
+    assign w_last_push = w_valid_dp & w_ready_dp;
+    assign w_last_pop  = w_dp_rsp_valid & w_dp_rsp_ready;
+% endif
 % endif
 
     //--------------------------------------
@@ -955,7 +1648,7 @@ _rsp_t ${protocol}_write_rsp_i,
 % if not one_write_port:
     always_comb begin : assign_tagged_w_req // need to have an always_comb block for Questa to not crap itself
         w_meta_req_tagged.dst_protocol = w_req.w_dp_req.dst_protocol;
-        w_meta_req_tagged.aw_req = w_req.aw_req;
+        w_meta_req_tagged.aw_req = w_aw_req;
     end
 % endif
 
@@ -998,11 +1691,11 @@ w_req.decouple_aw || (w_req.w_dp_req.dst_protocol inside {\
  ),
             .aw_req_i         (\
 % if one_write_port:
- w_req.aw_req                ),
+ w_aw_req                    ),
 % else:           
  w_meta_req_tagged           ),
 % endif
-            .aw_valid_i       ( w_valid                     ),
+            .aw_valid_i       ( w_valid_dp                  ),
             .aw_ready_o       ( aw_ready                    ),
             .aw_req_o         ( aw_req_dp                   ),
             .aw_valid_o       ( aw_valid_dp                 ),
@@ -1037,11 +1730,11 @@ w_req.decouple_aw || (w_req.w_dp_req.dst_protocol inside {\
             .usage_o   ( /* NOT CONNECTED */        ),
             .data_i    ( \
     % if one_write_port:
- w_req.aw_req              ),
+ w_aw_req                  ),
     % else:
  w_meta_req_tagged         ),
     % endif
-            .valid_i   ( w_valid && aw_ready        ),
+            .valid_i   ( w_valid_dp && aw_ready     ),
             .ready_o   ( aw_ready                   ),
             .data_o    ( aw_req_dp                  ),
             .valid_o   ( aw_valid_dp                ),
@@ -1062,11 +1755,11 @@ w_req.decouple_aw || (w_req.w_dp_req.dst_protocol inside {\
             .rst_ni     ( rst_ni            ),
             .testmode_i ( testmode_i        ),
             .clr_i      ( 1'b0              ),
-            .valid_i    ( w_valid           ),
+            .valid_i    ( w_valid_dp        ),
             .ready_o    ( aw_ready          ),
             .data_i     (\
     % if one_write_port:
- w_req.aw_req      ),
+ w_aw_req          ),
     % else:
  w_meta_req_tagged ),
     % endif
@@ -1103,13 +1796,29 @@ w_req.decouple_aw || (w_req.w_dp_req.dst_protocol inside {\
             $fatal(1, "Parameter BufferDepth has to be >= 12!");
         tf_len_width_max : assert(TFLenWidth <= AddrWidth) else
             $fatal(1, "Parameter TFLenWidth has to be <= AddrWidth!");
-% if route_capable:
-        route_reads_by_id : assert(!RouteReadsById || (HardwareLegalizer &&
-            ErrorCap == idma_pkg::NO_ERROR_HANDLING && $clog2(NumAxInFlight) <= AxiIdWidth)) else
-            $fatal(1, "RouteReadsById needs HardwareLegalizer, no error handling and $clog2(NumAxInFlight) <= AxiIdWidth!");
+% if region_capable:
+        read_regions : assert(NumReadRegions == 32'd1 || (HardwareLegalizer &&
+            ErrorCap == idma_pkg::NO_ERROR_HANDLING && !RAWCouplingAvail &&
+            $clog2(NumReadRegions) <= AxiIdWidth)) else
+            $fatal(1, "NumReadRegions > 1 needs HardwareLegalizer, no error handling, no R-AW coupler and $clog2(NumReadRegions) <= AxiIdWidth!");
+        read_regions_min : assert(NumReadRegions >= 32'd1) else
+            $fatal(1, "NumReadRegions has to be >= 1!");
+        write_regions : assert(NumWriteRegions == 32'd1) else
+            $fatal(1, "NumWriteRegions > 1 needs an AXI write port and no read regions!");
+% elif wregion_capable:
+        read_regions : assert(NumReadRegions == 32'd1) else
+            $fatal(1, "NumReadRegions > 1 needs an AXI read and an OBI write port!");
+        write_regions : assert(NumWriteRegions == 32'd1 || (HardwareLegalizer &&
+            ErrorCap == idma_pkg::NO_ERROR_HANDLING && !RAWCouplingAvail &&
+            $clog2(NumWriteRegions) <= AxiIdWidth)) else
+            $fatal(1, "NumWriteRegions > 1 needs HardwareLegalizer, no error handling, no R-AW coupler and $clog2(NumWriteRegions) <= AxiIdWidth!");
+        write_regions_min : assert(NumWriteRegions >= 32'd1) else
+            $fatal(1, "NumWriteRegions has to be >= 1!");
 % else:
-        route_reads_by_id : assert(!RouteReadsById) else
-            $fatal(1, "RouteReadsById needs an AXI read and an OBI write port!");
+        read_regions : assert(NumReadRegions == 32'd1) else
+            $fatal(1, "NumReadRegions > 1 needs an AXI read and an OBI write port!");
+        write_regions : assert(NumWriteRegions == 32'd1) else
+            $fatal(1, "NumWriteRegions > 1 needs an AXI write port and no read regions!");
 % endif
     end
     )

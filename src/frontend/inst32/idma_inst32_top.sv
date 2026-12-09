@@ -41,10 +41,24 @@ module idma_inst32_top #(
   // mux read ports between tcdm-tcdm and tcdm-axi?BeWidth
   parameter bit          MUX_READ               = 1'b0,
   parameter bit          TCDM_MEM2BANKS         = 1'b0,
-  // L2 -> L1 transfers (AXI read, OBI write) and L2 -> discard ones (AXI read, INIT write): route
-  // the read data by AXI ID, so that the AXI reads may come back in any order (the AXI ID of a
-  // read is then its slot, 0 to NB_OUTSND_BURSTS-1; needs $clog2(NB_OUTSND_BURSTS) <= AXI_ID_WIDTH)
-  parameter bit          ROUTE_READS_BY_ID      = 1'b0,
+  // L2 -> L1 and L2 -> discard transfers (stream 1): read regions. The AXI reads of a transfer
+  // whose source is in region r carry the AXI ID r, and their data goes through a datapath lane of
+  // its own, so the regions may answer in any order with respect to each other; each region must
+  // return its own reads in order. Region r > 0: READ_REGION_START[r] <= addr < READ_REGION_END[r];
+  // region 0: every other address. 1: no regions. Needs $clog2(READ_REGIONS) <= AXI_ID_WIDTH.
+  // A transfer must not read across a region boundary.
+  parameter int unsigned READ_REGIONS           = 1,
+  parameter logic [READ_REGIONS-1:0][AXI_ADDR_WIDTH-1:0] READ_REGION_START = '0,
+  parameter logic [READ_REGIONS-1:0][AXI_ADDR_WIDTH-1:0] READ_REGION_END   = '0,
+  // L1 -> L2 transfers (stream 0): write regions. The AXI writes of a transfer whose destination is
+  // in region r carry the AXI ID r, and their B responses complete the transfer in the order of
+  // that region, so the regions may answer B in any order with respect to each other; each region
+  // must answer its own B in order. Region r > 0: WRITE_REGION_START[r] <= addr <
+  // WRITE_REGION_END[r]; region 0: every other address. 1: no regions. Needs
+  // $clog2(WRITE_REGIONS) <= AXI_ID_WIDTH. A transfer must not write across a region boundary.
+  parameter int unsigned WRITE_REGIONS          = 1,
+  parameter logic [WRITE_REGIONS-1:0][AXI_ADDR_WIDTH-1:0] WRITE_REGION_START = '0,
+  parameter logic [WRITE_REGIONS-1:0][AXI_ADDR_WIDTH-1:0] WRITE_REGION_END   = '0,
   // when using mem2banks (implies AXI_DATA_WIDTH==64):
   // 4 ports per stream if read ports muxed, otherwise 6
   // when not using mem2banks:
@@ -519,6 +533,9 @@ module idma_inst32_top #(
         .MaskInvalidData     ( 1'b1              ),
         .HardwareLegalizer   ( 1'b1              ),
         .RejectZeroTransfers ( 1'b1              ),
+        .NumWriteRegions     ( WRITE_REGIONS      ),
+        .WriteRegionStart    ( WRITE_REGION_START ),
+        .WriteRegionEnd      ( WRITE_REGION_END   ),
         .ErrorHandling       ( 1'b0              ),
         .Burst_len           ( IDMA_BURST_LENGTH )
       ) i_idma_backend_r_obi_rw_init_w_axi (
@@ -748,7 +765,9 @@ module idma_inst32_top #(
         .MaskInvalidData     ( 1'b1              ),
         .HardwareLegalizer   ( 1'b1              ),
         .RejectZeroTransfers ( 1'b1              ),
-        .RouteReadsById      ( ROUTE_READS_BY_ID ),
+        .NumReadRegions      ( READ_REGIONS      ),
+        .ReadRegionStart     ( READ_REGION_START ),
+        .ReadRegionEnd       ( READ_REGION_END   ),
         .ErrorHandling       ( 1'b0              ),
         .Burst_len           ( IDMA_BURST_LENGTH )
       ) i_idma_backend_r_axi_rw_init_rw_obi (

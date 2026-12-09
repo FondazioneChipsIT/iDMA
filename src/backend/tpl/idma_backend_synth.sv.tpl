@@ -56,8 +56,18 @@ module idma_backend_synth_${name_uniqueifier} #(
     parameter bit          HardwareLegalizer   = 1'b1,
     /// Reject zero-length transfers
     parameter bit          RejectZeroTransfers = 1'b1,
-    /// Route the read data by AXI ID (AXI read and OBI write backends only)
-    parameter bit          RouteReadsById      = 1'b0,
+    /// Read regions, each with its AXI ID and datapath lane (AXI read and OBI write backends
+    /// only; see the backend). 1: no regions
+    parameter int unsigned NumReadRegions      = 32'd1,
+    /// Region r > 0: `ReadRegionStart[r] <= addr < ReadRegionEnd[r]`; region 0: every other address
+    parameter logic [NumReadRegions-1:0][AddrWidth-1:0] ReadRegionStart = '0,
+    parameter logic [NumReadRegions-1:0][AddrWidth-1:0] ReadRegionEnd   = '0,
+    /// Write regions, each with its AXI ID and completion order (AXI write backends only; see
+    /// the backend). 1: no regions
+    parameter int unsigned NumWriteRegions     = 32'd1,
+    /// Region r > 0: `WriteRegionStart[r] <= addr < WriteRegionEnd[r]`; region 0: every other address
+    parameter logic [NumWriteRegions-1:0][AddrWidth-1:0] WriteRegionStart = '0,
+    parameter logic [NumWriteRegions-1:0][AddrWidth-1:0] WriteRegionEnd   = '0,
     /// Should the error handler be present?
     parameter bit          ErrorHandling       = 1'b\
 % if one_read_port and one_write_port and ('axi' in used_read_protocols) and ('axi' in used_write_protocols):
@@ -302,7 +312,12 @@ ${p}_${database[p]['write_meta_channel']}_width\
         .RAWCouplingAvail     ( RAWCouplingAvail        ),
         .HardwareLegalizer    ( HardwareLegalizer       ),
         .RejectZeroTransfers  ( RejectZeroTransfers     ),
-        .RouteReadsById       ( RouteReadsById          ),
+        .NumReadRegions       ( NumReadRegions          ),
+        .ReadRegionStart      ( ReadRegionStart         ),
+        .ReadRegionEnd        ( ReadRegionEnd           ),
+        .NumWriteRegions      ( NumWriteRegions         ),
+        .WriteRegionStart     ( WriteRegionStart        ),
+        .WriteRegionEnd       ( WriteRegionEnd          ),
         .ErrorCap             ( ErrorCap                ),
         .idma_req_t           ( idma_req_t              ),
         .idma_rsp_t           ( idma_rsp_t              ),
