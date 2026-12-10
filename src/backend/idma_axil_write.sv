@@ -166,6 +166,7 @@ module idma_axil_write #(
     //--------------------------------------
     // connect w_dp response payload
     assign w_dp_rsp_o.resp = write_rsp_i.b.resp;
+    assign w_dp_rsp_o.id   = '0;
 
     // w_dp_valid_o is triggered once the write answer is here
     assign w_dp_valid_o = write_rsp_i.b_valid;
