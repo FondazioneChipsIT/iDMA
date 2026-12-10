@@ -45,6 +45,10 @@ module idma_inst32_top #(
   // the read data by AXI ID, so that the AXI reads may come back in any order (the AXI ID of a
   // read is then its slot, 0 to NB_OUTSND_BURSTS-1; needs $clog2(NB_OUTSND_BURSTS) <= AXI_ID_WIDTH)
   parameter bit          ROUTE_READS_BY_ID      = 1'b0,
+  // L1 -> L2 transfers (OBI read, AXI write) and memsets into L2 (INIT read, AXI write): every AXI
+  // write burst in flight has its own AXI ID (its slot, 0 to NB_OUTSND_BURSTS-1), so that the B
+  // responses may come back in any order; needs $clog2(NB_OUTSND_BURSTS) <= AXI_ID_WIDTH
+  parameter bit          ROUTE_WRITES_BY_ID     = 1'b0,
   // when using mem2banks (implies AXI_DATA_WIDTH==64):
   // 4 ports per stream if read ports muxed, otherwise 6
   // when not using mem2banks:
@@ -519,6 +523,7 @@ module idma_inst32_top #(
         .MaskInvalidData     ( 1'b1              ),
         .HardwareLegalizer   ( 1'b1              ),
         .RejectZeroTransfers ( 1'b1              ),
+        .RouteWritesById     ( ROUTE_WRITES_BY_ID ),
         .ErrorHandling       ( 1'b0              ),
         .Burst_len           ( IDMA_BURST_LENGTH )
       ) i_idma_backend_r_obi_rw_init_w_axi (

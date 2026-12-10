@@ -261,6 +261,7 @@ module idma_tilelink_write #(
     // connect w_dp response payload
     assign w_dp_rsp_o.resp = {write_rsp_i.d.corrupt, write_rsp_i.d.denied};
     assign w_dp_rsp_o.user = '0;
+    assign w_dp_rsp_o.id   = '0;
 
     // w_dp_valid_o is triggered once the write answer is here
     assign w_dp_valid_o = write_rsp_i.d_valid;

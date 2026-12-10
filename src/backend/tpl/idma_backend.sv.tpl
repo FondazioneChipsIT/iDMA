@@ -10,6 +10,7 @@
 `include "common_cells/registers.svh"
 `include "idma/guard.svh"
 <% route_capable = ('axi' in used_read_protocols) and ('obi' in used_write_protocols) %>
+<% wroute_capable = ('axi' in used_write_protocols) and not route_capable %>
 /// The iDMA backend implements an arbitrary 1D copy engine
 module idma_backend_${name_uniqueifier} #(
     /// Data width
@@ -54,6 +55,11 @@ module idma_backend_${name_uniqueifier} #(
     /// order (`idma_route_axi_obi`).
     /// Needs the hardware legalizer, no error handling and `$clog2(NumAxInFlight) <= AxiIdWidth`
     parameter bit RouteReadsById             = 1'b0,
+    /// Route the write responses by AXI ID (backends with an AXI write port and without
+    /// `RouteReadsById` support only): every AXI write burst in flight has its own AXI ID (its
+    /// slot, 0 to `NumAxInFlight`-1), so the B responses may come back in any order.
+    /// Needs no error handling and `$clog2(NumAxInFlight) <= AxiIdWidth`
+    parameter bit RouteWritesById            = 1'b0,
     /// Should the error handler be present?
     parameter idma_pkg::error_cap_e ErrorCap = idma_pkg::NO_ERROR_HANDLING,
     /// Print the info of the FIFO configuration
@@ -244,9 +250,11 @@ _rsp_t ${protocol}_write_rsp_i,
     /// The datapath write response type provides feedback from the write part of the datapath:
     /// - `resp`: The response from the B channel of the AXI4 manager interface
     /// - `user`: The user field from the B channel of the AXI4 manager interface
+    /// - `id`: The ID from the B channel of the AXI4 manager interface ('0 for other protocols)
     typedef struct packed {
         axi_pkg::resp_t resp;
         user_t          user;
+        id_t            id;
     } w_dp_rsp_t;
 
     /// The iDMA read request bundles an `AR` type and a datapath read response type together.
@@ -392,6 +400,10 @@ _rsp_t ${protocol}_write_rsp_i,
     logic r_valid_dp;
     // the last flag store holds a write burst
     logic w_last_valid;
+    // last flag store handshake
+    logic w_last_push, w_last_pop;
+    // AW of the write burst leaving the legalizer (its ID is the slot with route writes by ID)
+    write_meta_channel_t w_aw_req;
 % if route_capable:
 
     // transport layer ports and busy flags, before the router by ID takes the ports over
@@ -400,6 +412,12 @@ _rsp_t ${protocol}_write_rsp_i,
     obi_req_t tl_obi_write_req;
     obi_rsp_t tl_obi_write_rsp;
     logic     tl_r_dp_busy, tl_w_dp_busy, tl_buffer_busy;
+% elif wroute_capable:
+
+    // transport layer busy flags, before the write routing by ID adds its own
+    logic tl_r_dp_busy, tl_w_dp_busy, tl_buffer_busy;
+    // response to the frontend and write response handshake, without error handler
+    logic wr_rsp_valid, wr_rsp_last, wr_dp_rsp_ready;
 % endif
 
     //--------------------------------------
@@ -544,7 +562,11 @@ _rsp_t ${protocol}_write_rsp_i,
 % else:
     assign r_ready = r_dp_req_in_ready & ar_ready;
 % endif
+% if wroute_capable:
+    // (w_ready: see "Route writes by ID" below)
+% else:
     assign w_ready = w_dp_req_in_ready & aw_ready & w_last_ready;
+% endif
 
 
     //--------------------------------------
@@ -604,6 +626,10 @@ _rsp_t ${protocol}_write_rsp_i,
         assign idma_rsp.pld       = 1'b0;
 % if route_capable:
         // idma_rsp.last and rsp_valid: see "Route by ID" below
+% elif wroute_capable:
+        // see "Route writes by ID" below
+        assign idma_rsp.last      = wr_rsp_last;
+        assign rsp_valid          = wr_rsp_valid;
 % else:
         assign idma_rsp.last      = w_super_last;
         assign rsp_valid          = w_dp_rsp_valid & w_last_burst;
@@ -613,7 +639,11 @@ _rsp_t ${protocol}_write_rsp_i,
         assign legalizer_kill     = 1'b0;
         assign dp_poison          = 1'b0;
         assign r_dp_rsp_ready     = rsp_ready;
+% if wroute_capable:
+        assign w_dp_rsp_ready     = wr_dp_rsp_ready;
+% else:
         assign w_dp_rsp_ready     = rsp_ready;
+% endif
         assign busy_o.eh_fsm_busy = 1'b0;
         assign busy_o.eh_cnt_busy = 1'b0;
 
@@ -724,11 +754,11 @@ _rsp_t ${protocol}_write_rsp_i,
         .flush_i    ( 1'b0                            ),
         .usage_o    ( /* NOT CONNECTED */             ),
         .data_i     ( {w_req.super_last, w_req.last}  ),
-        .valid_i    ( w_valid & w_ready               ),
+        .valid_i    ( w_last_push                     ),
         .ready_o    ( w_last_ready                    ),
         .data_o     ( {w_super_last, w_last_burst}    ),
         .valid_o    ( w_last_valid                    ),
-        .ready_i    ( w_dp_rsp_valid & w_dp_rsp_ready )
+        .ready_i    ( w_last_pop                      )
     );
 
     //--------------------------------------
@@ -821,7 +851,7 @@ _rsp_t ${protocol}_write_rsp_i,
         .aw_valid_i      ( aw_valid_dp          ),
         .aw_ready_o      ( aw_ready_dp          ),
         .dp_poison_i     ( dp_poison            ),
-% if route_capable:
+% if route_capable or wroute_capable:
         .r_dp_busy_o     ( tl_r_dp_busy         ),
         .w_dp_busy_o     ( tl_w_dp_busy         ),
         .buffer_busy_o   ( tl_buffer_busy       ),
@@ -944,9 +974,206 @@ _rsp_t ${protocol}_write_rsp_i,
     end
 % else:
     // not available: this backend has no AXI read and OBI write port
+    assign r_valid_dp  = r_valid;
+% if not wroute_capable:
     assign leg_valid   = req_valid;
     assign req_ready_o = leg_ready;
-    assign r_valid_dp  = r_valid;
+% endif
+% endif
+
+    //--------------------------------------
+    // Route writes by ID
+    //--------------------------------------
+% if wroute_capable:
+    if (RouteWritesById) begin : gen_route_writes
+        // Every AXI write burst in flight has its own slot, whose index is the AXI ID of its AW: the
+        // B responses may come back in any order (e.g. from different subordinates), a B marks
+        // its slot as done. The W data follows the AW order, so the datapath stays as it is; only
+        // the completion changes. The slots retire in launch order: a transfer whose last burst
+        // retires has completed. The other write ports (e.g. INIT) answer in their own order: the
+        // last-flag store above holds their bursts. The transport layer passes the responses on in
+        // the order of the protocols of the bursts, but takes any B for an AXI turn, so a response
+        // of another port can overtake an older AXI write: a one-bit queue of the protocol of each
+        // burst, popped by each response, tells the two apart.
+        // The AXI transfers and the other ones complete in order among themselves: each counts
+        // them, and a queue of the kind of each transfer, in launch order, reports them in launch
+        // order.
+        localparam bit          HasOtherWrites = 1'b${'1' if len(used_write_protocols) > 1 else '0'};
+        localparam int unsigned NumSlots   = NumAxInFlight;
+        localparam int unsigned SlotWidth  = cf_math_pkg::idx_width(NumSlots);
+        localparam int unsigned OrderDepth = MetaFifoDepth;
+        localparam int unsigned CntWidth   = $clog2(OrderDepth + 1);
+        typedef logic [SlotWidth-1:0] slot_t;
+        typedef logic [CntWidth-1:0]  cnt_t;
+
+        logic  order_full, order_empty, order_push, order_pop, head_is_axi, head_super_last;
+        logic  burst_is_axi, burst_push, rsp_is_axi, proto_full, proto_empty;
+        logic  slot_alloc, slot_retire, b_valid, axi_done, oth_done;
+        slot_t tail_q, tail_d, head_q, head_d, b_slot;
+        logic  [NumSlots-1:0] busy_d, busy_q, done_d, done_q, last_d, last_q;
+        cnt_t  axi_cnt_d, axi_cnt_q, oth_cnt_d, oth_cnt_q;
+
+        //--------------------------------------
+        // Transfers: launch order
+        //--------------------------------------
+        // a transfer is taken when its kind can be queued in the launch order
+        assign leg_valid   = req_valid & ~order_full;
+        assign req_ready_o = leg_ready & ~order_full;
+        assign order_push  = leg_valid & leg_ready;
+
+        fifo_v3 #(
+            .FALL_THROUGH ( 1'b0       ),
+            .DEPTH        ( OrderDepth ),
+            .dtype        ( logic[1:0] )
+        ) i_launch_order (
+            .clk_i      ( clk_i                                                            ),
+            .rst_ni     ( rst_ni                                                           ),
+            .flush_i    ( 1'b0                                                             ),
+            .testmode_i ( testmode_i                                                       ),
+            .full_o     ( order_full                                                       ),
+            .empty_o    ( order_empty                                                      ),
+            .usage_o    ( /* NOT CONNECTED */                                              ),
+            .data_i     ( {idma_req_i.opt.last, idma_req_i.opt.dst_protocol == idma_pkg::AXI} ),
+            .push_i     ( order_push                                                       ),
+            .data_o     ( {head_super_last, head_is_axi}                                   ),
+            .pop_i      ( order_pop                                                        )
+        );
+
+        // the oldest transfer is reported once its kind has completed it
+        assign wr_rsp_valid = ~order_empty & (head_is_axi ? (axi_cnt_q != '0) : (oth_cnt_q != '0));
+        assign wr_rsp_last  = head_super_last;
+        assign order_pop    = wr_rsp_valid & rsp_ready;
+
+        assign axi_cnt_d = axi_cnt_q + cnt_t'(axi_done) - cnt_t'(order_pop &  head_is_axi);
+        assign oth_cnt_d = oth_cnt_q + cnt_t'(oth_done) - cnt_t'(order_pop & ~head_is_axi);
+
+        `FF(axi_cnt_q, axi_cnt_d, '0, clk_i, rst_ni)
+        `FF(oth_cnt_q, oth_cnt_d, '0, clk_i, rst_ni)
+
+        //--------------------------------------
+        // Write bursts and responses
+        //--------------------------------------
+        // a write burst leaves the legalizer
+        assign burst_is_axi = w_req.w_dp_req.dst_protocol == idma_pkg::AXI;
+        assign burst_push   = w_valid & w_ready;
+
+        // the AW of every AXI write burst carries its slot as ID
+        always_comb begin : proc_aw_id
+            w_aw_req = w_req.aw_req;
+            if (burst_is_axi) begin
+                w_aw_req.axi.aw_chan.id = id_t'(tail_q);
+            end
+        end
+
+        // protocol of each burst, in the order of the transport layer: tells whether the next
+        // response is a B (AXI) or the response of another write port
+        if (HasOtherWrites) begin : gen_proto_order
+            fifo_v3 #(
+                .FALL_THROUGH ( 1'b0          ),
+                .DEPTH        ( MetaFifoDepth ),
+                .dtype        ( logic         )
+            ) i_proto_order (
+                .clk_i      ( clk_i               ),
+                .rst_ni     ( rst_ni              ),
+                .flush_i    ( 1'b0                ),
+                .testmode_i ( testmode_i          ),
+                .full_o     ( proto_full          ),
+                .empty_o    ( proto_empty         ),
+                .usage_o    ( /* NOT CONNECTED */ ),
+                .data_i     ( burst_is_axi        ),
+                .push_i     ( burst_push          ),
+                .data_o     ( rsp_is_axi          ),
+                .pop_i      ( w_dp_rsp_valid      )
+            );
+        end else begin : gen_no_proto_order
+            assign proto_full  = 1'b0;
+            assign proto_empty = 1'b0;
+            assign rsp_is_axi  = 1'b1;
+        end
+
+        // write responses: always taken (counted in axi_cnt_q and oth_cnt_q)
+        assign wr_dp_rsp_ready = 1'b1;
+
+        // the other write ports: the last-flag store above
+        assign w_last_push = burst_push & ~burst_is_axi;
+        assign w_last_pop  = w_dp_rsp_valid & ~rsp_is_axi;
+        assign oth_done    = w_last_pop & w_last_burst;
+
+        // AXI: the slots, taken at the tail, marked done by their B, retired at the head
+        assign slot_alloc  = burst_push & burst_is_axi;
+        assign b_valid     = w_dp_rsp_valid & rsp_is_axi;
+        assign b_slot      = slot_t'(w_dp_rsp.id);
+        assign slot_retire = busy_q[head_q] & done_q[head_q];
+        assign axi_done    = slot_retire & last_q[head_q];
+
+        assign tail_d = (tail_q == slot_t'(NumSlots - 1)) ? '0 : tail_q + slot_t'(1);
+        assign head_d = (head_q == slot_t'(NumSlots - 1)) ? '0 : head_q + slot_t'(1);
+
+        always_comb begin : proc_slots
+            busy_d = busy_q;
+            done_d = done_q;
+            last_d = last_q;
+            if (slot_retire) begin
+                busy_d[head_q] = 1'b0;
+            end
+            if (b_valid) begin
+                done_d[b_slot] = 1'b1;
+            end
+            if (slot_alloc) begin
+                busy_d[tail_q] = 1'b1;
+                done_d[tail_q] = 1'b0;
+                last_d[tail_q] = w_req.last;
+            end
+        end
+
+        `FF(busy_q, busy_d, '0, clk_i, rst_ni)
+        `FF(done_q, done_d, '0, clk_i, rst_ni)
+        `FF(last_q, last_d, '0, clk_i, rst_ni)
+        `FFL(tail_q, tail_d, slot_alloc,  '0, clk_i, rst_ni)
+        `FFL(head_q, head_d, slot_retire, '0, clk_i, rst_ni)
+
+        // the legalizer only offers a write burst when its queues are ready: a free slot for an AXI
+        // burst, room in the last-flag store for the others
+        assign w_ready = w_dp_req_in_ready & aw_ready & ~proto_full &
+                         (burst_is_axi ? ~busy_q[tail_q] : w_last_ready);
+
+        assign busy_o.r_dp_busy   = tl_r_dp_busy;
+        assign busy_o.w_dp_busy   = tl_w_dp_busy | ~order_empty;
+        assign busy_o.buffer_busy = tl_buffer_busy;
+
+        //--------------------------------------
+        // Assertions
+        //--------------------------------------
+        `IDMA_NONSYNTH_BLOCK(
+        // every B names a slot waiting for its B
+        b_id_names_pending_slot : assert property (@(posedge clk_i) disable iff (!rst_ni)
+            b_valid |-> ((w_dp_rsp.id < NumSlots) && busy_q[b_slot] && !done_q[b_slot]))
+            else $error("A write response with an ID that names no slot waiting for a B!");
+        // every response answers a burst the protocol queue knows
+        rsp_has_burst : assert property (@(posedge clk_i) disable iff (!rst_ni)
+            w_dp_rsp_valid |-> ~proto_empty)
+            else $error("A write response without a write burst in the protocol queue!");
+        )
+
+    end else begin : gen_no_route_writes
+        assign leg_valid          = req_valid;
+        assign req_ready_o        = leg_ready;
+        assign w_ready            = w_dp_req_in_ready & aw_ready & w_last_ready;
+        assign w_aw_req           = w_req.aw_req;
+        assign w_last_push        = w_valid & w_ready;
+        assign w_last_pop         = w_dp_rsp_valid & w_dp_rsp_ready;
+        assign wr_dp_rsp_ready    = rsp_ready;
+        assign wr_rsp_last        = w_super_last;
+        assign wr_rsp_valid       = w_dp_rsp_valid & w_last_burst;
+        assign busy_o.r_dp_busy   = tl_r_dp_busy;
+        assign busy_o.w_dp_busy   = tl_w_dp_busy;
+        assign busy_o.buffer_busy = tl_buffer_busy;
+    end
+% else:
+    // not available: this backend has no AXI write port, or supports the route by ID of the reads
+    assign w_aw_req    = w_req.aw_req;
+    assign w_last_push = w_valid & w_ready;
+    assign w_last_pop  = w_dp_rsp_valid & w_dp_rsp_ready;
 % endif
 
     //--------------------------------------
@@ -955,7 +1182,7 @@ _rsp_t ${protocol}_write_rsp_i,
 % if not one_write_port:
     always_comb begin : assign_tagged_w_req // need to have an always_comb block for Questa to not crap itself
         w_meta_req_tagged.dst_protocol = w_req.w_dp_req.dst_protocol;
-        w_meta_req_tagged.aw_req = w_req.aw_req;
+        w_meta_req_tagged.aw_req = w_aw_req;
     end
 % endif
 
@@ -998,7 +1225,7 @@ w_req.decouple_aw || (w_req.w_dp_req.dst_protocol inside {\
  ),
             .aw_req_i         (\
 % if one_write_port:
- w_req.aw_req                ),
+ w_aw_req                    ),
 % else:           
  w_meta_req_tagged           ),
 % endif
@@ -1037,7 +1264,7 @@ w_req.decouple_aw || (w_req.w_dp_req.dst_protocol inside {\
             .usage_o   ( /* NOT CONNECTED */        ),
             .data_i    ( \
     % if one_write_port:
- w_req.aw_req              ),
+ w_aw_req                  ),
     % else:
  w_meta_req_tagged         ),
     % endif
@@ -1066,7 +1293,7 @@ w_req.decouple_aw || (w_req.w_dp_req.dst_protocol inside {\
             .ready_o    ( aw_ready          ),
             .data_i     (\
     % if one_write_port:
- w_req.aw_req      ),
+ w_aw_req          ),
     % else:
  w_meta_req_tagged ),
     % endif
@@ -1110,6 +1337,14 @@ w_req.decouple_aw || (w_req.w_dp_req.dst_protocol inside {\
 % else:
         route_reads_by_id : assert(!RouteReadsById) else
             $fatal(1, "RouteReadsById needs an AXI read and an OBI write port!");
+% endif
+% if wroute_capable:
+        route_writes_by_id : assert(!RouteWritesById || (ErrorCap == idma_pkg::NO_ERROR_HANDLING
+            && $clog2(NumAxInFlight) <= AxiIdWidth)) else
+            $fatal(1, "RouteWritesById needs no error handling and $clog2(NumAxInFlight) <= AxiIdWidth!");
+% else:
+        route_writes_by_id : assert(!RouteWritesById) else
+            $fatal(1, "RouteWritesById needs an AXI write port and no RouteReadsById support!");
 % endif
     end
     )

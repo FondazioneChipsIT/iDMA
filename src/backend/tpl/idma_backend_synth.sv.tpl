@@ -58,6 +58,8 @@ module idma_backend_synth_${name_uniqueifier} #(
     parameter bit          RejectZeroTransfers = 1'b1,
     /// Route the read data by AXI ID (AXI read and OBI write backends only)
     parameter bit          RouteReadsById      = 1'b0,
+    /// Route the write responses by AXI ID (AXI write backends without RouteReadsById only)
+    parameter bit          RouteWritesById     = 1'b0,
     /// Should the error handler be present?
     parameter bit          ErrorHandling       = 1'b\
 % if one_read_port and one_write_port and ('axi' in used_read_protocols) and ('axi' in used_write_protocols):
@@ -303,6 +305,7 @@ ${p}_${database[p]['write_meta_channel']}_width\
         .HardwareLegalizer    ( HardwareLegalizer       ),
         .RejectZeroTransfers  ( RejectZeroTransfers     ),
         .RouteReadsById       ( RouteReadsById          ),
+        .RouteWritesById      ( RouteWritesById         ),
         .ErrorCap             ( ErrorCap                ),
         .idma_req_t           ( idma_req_t              ),
         .idma_rsp_t           ( idma_rsp_t              ),
