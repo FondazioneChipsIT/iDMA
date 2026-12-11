@@ -240,7 +240,7 @@ module idma_inst32_top #(
   typedef logic [StreamWidth-1:0] stream_width_t;
 
   // iDMA request / response types
-  `IDMA_TYPEDEF_FULL_REQ_T(idma_req_t, id_t, addr_t, tf_len_t)
+  `IDMA_TYPEDEF_FULL_REQ_T(idma_req_t, id_t, addr_t, tf_len_t, user_t)
   `IDMA_TYPEDEF_FULL_RSP_T(idma_rsp_t, addr_t)
 
   // iDMA ND request
@@ -346,6 +346,7 @@ module idma_inst32_top #(
     .NumRegs       (NumRegs),
     .NumStreams    (NumStreams),
     .IdCounterWidth(32'd32),
+    .UserWidth     (AXI_USER_WIDTH),
     .reg_req_t     (dma_regs_req_t),
     .reg_rsp_t     (dma_regs_rsp_t),
     .dma_req_t     (idma_nd_req_t)
@@ -548,6 +549,7 @@ module idma_inst32_top #(
         .req_src_reduce_len_i ( idma_req[s].opt.beo.src_reduce_len    ),
         .req_dst_reduce_len_i ( idma_req[s].opt.beo.dst_reduce_len    ),
         .req_last_i         ( idma_req[s].opt.last                    ),
+        .req_user_i         ( idma_req[s].user                        ),
         .rsp_valid_o        ( be_rsp_valid[s]                         ),
         .rsp_ready_i        ( be_rsp_ready[s]                         ),
         .rsp_cause_o        ( idma_rsp[s].pld.cause                   ),
@@ -777,6 +779,7 @@ module idma_inst32_top #(
         .req_src_reduce_len_i ( idma_req[s].opt.beo.src_reduce_len    ),
         .req_dst_reduce_len_i ( idma_req[s].opt.beo.dst_reduce_len    ),
         .req_last_i         ( idma_req[s].opt.last                    ),
+        .req_user_i         ( idma_req[s].user                        ),
         .rsp_valid_o        ( be_rsp_valid[s]                         ),
         .rsp_ready_i        ( be_rsp_ready[s]                         ),
         .rsp_cause_o        ( idma_rsp[s].pld.cause                   ),
