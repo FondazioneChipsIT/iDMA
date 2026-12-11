@@ -537,6 +537,8 @@ ${database[protocol]['legalizer_read_meta_channel']}
         tailer:       OffsetWidth'(r_num_bytes + r_addr_offset),
         shift:        opt_tf_q.read_shift,
         decouple_aw:  opt_tf_q.decouple_aw,
+        // same as the AXI AR len: lets the AXI read count the beats instead of using RLAST
+        num_beats:    axi_pkg::len_t'((r_num_bytes + r_addr_offset - 'd1) >> OffsetWidth),
         is_single:    r_num_bytes <= StrbWidth
     };
 

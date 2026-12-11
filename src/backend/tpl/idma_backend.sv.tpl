@@ -198,6 +198,7 @@ _rsp_t ${protocol}_write_rsp_i,
     ///              bus width.
     /// - `shift`: The amount the data needs to be shifted
     /// - `decouple_aw`: If the transfer has the AW decoupled from the R
+    /// - `num_beats`: The number of beats this burst consist of, minus one (the AXI `len`)
     /// - `is_single`: Is this transfer just one beat long? `(len == 0)`
     typedef struct packed {
         idma_pkg::protocol_e src_protocol;
@@ -205,6 +206,7 @@ _rsp_t ${protocol}_write_rsp_i,
         offset_t             tailer;
         offset_t             shift;
         logic                decouple_aw;
+        axi_pkg::len_t       num_beats;
         logic                is_single;
     } r_dp_req_t;
 
@@ -479,6 +481,7 @@ _rsp_t ${protocol}_write_rsp_i,
             tailer:      OffsetWidth'(idma_req_i.length + idma_req_i.src_addr[OffsetWidth-1:0]),
             shift:       OffsetWidth'(idma_req_i.src_addr[OffsetWidth-1:0]),
             decouple_aw: idma_req_i.opt.beo.decouple_aw,
+            num_beats:   len,
             is_single:   len == '0
         };
 
