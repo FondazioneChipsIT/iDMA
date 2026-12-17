@@ -27,6 +27,11 @@
 /// - **Discard.** The beats of a burst marked `discard_i` are taken and written nowhere; its
 ///   transfer completes when all its bursts are received.
 ///
+/// Structure: `idma_route_slots` (slot table), `idma_route_realign` (byte lanes of a beat),
+/// `idma_route_tags` (transfers and completion), `idma_route_obi_write` (OBI write port), and
+/// a `stream_register` for AR. This module takes the R beats (one OBI write per cycle) and
+/// connects the parts.
+///
 /// Limits: AXI read errors are ignored, as without error handling; the AXI ID of the transfer is
 /// replaced by the slot number on AR (and kept on the OBI `aid`); needs
 /// `$clog2(NumSlots) <= AxiIdWidth`.
@@ -105,7 +110,6 @@ module idma_route_axi_obi #(
 
     localparam int unsigned SlotWidth = cf_math_pkg::idx_width(NumSlots);
     localparam int unsigned TagWidth  = cf_math_pkg::idx_width(NumTags);
-    localparam int unsigned CntWidth  = $clog2(NumSlots + WrFifoDepth + WrRspDepth + 1) + 1;
     localparam int unsigned WordWidth = AddrWidth - OffsetWidth;
 
     typedef logic [OffsetWidth-1:0]    offset_t;
@@ -116,7 +120,6 @@ module idma_route_axi_obi #(
     typedef logic [AxiIdWidth-1:0]     axi_id_t;
     typedef logic [SlotWidth-1:0]      slot_t;
     typedef logic [TagWidth-1:0]       tag_t;
-    typedef logic [CntWidth-1:0]       cnt_t;
 
     /// What a slot keeps of its burst
     typedef struct packed {
@@ -137,147 +140,149 @@ module idma_route_axi_obi #(
         axi_id_t    aid;
     } wr_t;
 
-    function automatic tag_t next_tag(tag_t t);
-        return (t == tag_t'(NumTags - 1)) ? '0 : t + tag_t'(1);
-    endfunction
-
-    // slots
-    logic       [NumSlots-1:0] slot_used_q,  slot_used_d;
-    slot_cfg_t  [NumSlots-1:0] slot_cfg_q,   slot_cfg_d;
-    word_addr_t [NumSlots-1:0] slot_addr_q,  slot_addr_d;
-    logic       [NumSlots-1:0] slot_first_q, slot_first_d;
-    beat_t      [NumSlots-1:0] slot_carry_q, slot_carry_d;
-    strb_t      [NumSlots-1:0] slot_cmask_q, slot_cmask_d;
-
-    // tags
-    tag_t                     head_q, head_d, tail_q, tail_d;
-    logic                     open_q, open_d;
-    logic       [NumTags-1:0] tag_busy_q,   tag_busy_d;
-    logic       [NumTags-1:0] tag_issued_q, tag_issued_d;
-    logic       [NumTags-1:0] tag_slast_q,  tag_slast_d;
-    cnt_t       [NumTags-1:0] tag_cnt_q,    tag_cnt_d;
-
-    // AR register
-    read_meta_chan_t ar_q, ar_d;
-    logic            ar_valid_q, ar_valid_d;
-
     // read burst acceptance
-    slot_t free_slot;
-    logic  no_free_slot;
-    logic  tag_ok, ar_free, req_hs;
-    addr_t first_word_addr;
+    slot_t           free_slot;
+    logic            no_free_slot;
+    tag_t            issue_tag;
+    logic            tag_ok, ar_free, req_hs;
+    addr_t           first_word_addr;
+    slot_cfg_t       new_cfg;
+    read_meta_chan_t ar_in, ar_q;
+    logic            ar_valid_q;
 
     // R beat
-    slot_t     r_slot;
-    slot_cfg_t r_cfg;
-    strb_t     first_mask, last_mask, src_mask;
-    logic [2*DataWidth-1:0] rot_data_tmp;
-    logic [2*StrbWidth-1:0] rot_mask_tmp;
-    beat_t     rot_data;
-    strb_t     rot_mask, low_lanes, w0_mask, w1_mask;
-    wr_t       w0, w1;
-    logic      need_w0, need_w1;
-    logic      half_q, half_d;
-    logic      r_ready, beat_hs, beat_last;
+    slot_t      r_slot;
+    slot_cfg_t  r_cfg;
+    word_addr_t r_addr;
+    logic       r_first, r_used;
+    beat_t      r_carry, rot_data, w0_data, w1_data;
+    strb_t      r_cmask, w0_be, w1_be;
+    wr_t        w0, w1;
+    logic       need_w0, need_w1;
+    logic       half_q, half_d;
+    logic       r_ready, beat_hs, beat_last;
 
     // OBI write
-    wr_t  push_data, wr_head;
-    logic push, wr_full, wr_empty, wr_pop;
-    tag_t rsp_tag;
-    logic wrsp_full, wrsp_empty;
+    wr_t  push_data;
+    logic push, wr_full, wr_rsp_valid;
+    tag_t wr_rsp_tag;
+
+    // busy
+    logic slots_busy, tags_busy, wr_busy;
 
     //--------------------------------------
     // Read bursts: slot, tag, AR
     //--------------------------------------
-    lzc #(
-        .WIDTH ( NumSlots ),
-        .MODE  ( 1'b0     )
-    ) i_free_slot (
-        .in_i    ( ~slot_used_q ),
-        .cnt_o   ( free_slot    ),
-        .empty_o ( no_free_slot )
-    );
-
-    // a new transfer needs its tag free; the next bursts of a transfer use the tag it has
-    assign tag_ok  = open_q | ~tag_busy_q[tail_q];
-    assign ar_free = ~ar_valid_q | axi_read_rsp_i.ar_ready;
+    // a new burst needs a free slot, its transfer's tag (see idma_route_tags) and room in AR
     assign ready_o = ~no_free_slot & tag_ok & ar_free;
     assign req_hs  = valid_i & ready_o;
 
     // destination of the first byte of the aligned first beat: its word and lane rotation
     assign first_word_addr = dst_addr_i - addr_t'(offset_i);
 
+    assign new_cfg = '{
+        delta:   first_word_addr[OffsetWidth-1:0],
+        offset:  offset_i,
+        tailer:  tailer_i,
+        tag:     issue_tag,
+        aid:     ar_req_i.axi.ar_chan.id,
+        discard: discard_i
+    };
+
+    // the AR carries the slot as its ID
     always_comb begin : proc_ar
-        ar_d       = ar_q;
-        ar_valid_d = ar_valid_q & ~axi_read_rsp_i.ar_ready;
-        if (req_hs) begin
-            ar_d                   = ar_req_i;
-            ar_d.axi.ar_chan.id    = axi_id_t'(free_slot);
-            ar_valid_d             = 1'b1;
-        end
+        ar_in                 = ar_req_i;
+        ar_in.axi.ar_chan.id  = axi_id_t'(free_slot);
     end
+
+    stream_register #(
+        .T ( read_meta_chan_t )
+    ) i_ar_reg (
+        .clk_i      ( clk_i                     ),
+        .rst_ni     ( rst_ni                    ),
+        .clr_i      ( 1'b0                      ),
+        .testmode_i ( testmode_i                ),
+        .valid_i    ( req_hs                    ),
+        .ready_o    ( ar_free                   ),
+        .data_i     ( ar_in                     ),
+        .valid_o    ( ar_valid_q                ),
+        .ready_i    ( axi_read_rsp_i.ar_ready   ),
+        .data_o     ( ar_q                      )
+    );
+
+    //--------------------------------------
+    // Slots
+    //--------------------------------------
+    assign r_slot = slot_t'(axi_read_rsp_i.r.id);
+
+    idma_route_slots #(
+        .NumSlots ( NumSlots    ),
+        .cfg_t    ( slot_cfg_t  ),
+        .addr_t   ( word_addr_t ),
+        .data_t   ( beat_t      ),
+        .strb_t   ( strb_t      )
+    ) i_slots (
+        .clk_i        ( clk_i                                     ),
+        .rst_ni       ( rst_ni                                    ),
+        .alloc_i      ( req_hs                                    ),
+        .alloc_cfg_i  ( new_cfg                                   ),
+        .alloc_addr_i ( first_word_addr[AddrWidth-1:OffsetWidth]  ),
+        .free_slot_o  ( free_slot                                 ),
+        .full_o       ( no_free_slot                              ),
+        .beat_slot_i  ( r_slot                                    ),
+        .beat_cfg_o   ( r_cfg                                     ),
+        .beat_addr_o  ( r_addr                                    ),
+        .beat_first_o ( r_first                                   ),
+        .beat_carry_o ( r_carry                                   ),
+        .beat_cmask_o ( r_cmask                                   ),
+        .beat_used_o  ( r_used                                    ),
+        .beat_i       ( beat_hs                                   ),
+        .beat_last_i  ( axi_read_rsp_i.r.last                     ),
+        .beat_carry_i ( rot_data                                  ),
+        .beat_cmask_i ( w1_be                                     ),
+        .busy_o       ( slots_busy                                )
+    );
 
     //--------------------------------------
     // R beats
     //--------------------------------------
-    assign r_slot = slot_t'(axi_read_rsp_i.r.id);
-    assign r_cfg  = slot_cfg_q[r_slot];
-
-    // valid source bytes of the beat
-    assign first_mask = '1 << r_cfg.offset;
-    assign last_mask  = '1 >> (StrbWidth - r_cfg.tailer);
-
-    always_comb begin : proc_src_mask
-        src_mask = '1;
-        if (slot_first_q[r_slot]) begin
-            src_mask = src_mask & first_mask;
-        end
-        if (axi_read_rsp_i.r.last && (r_cfg.tailer != '0)) begin
-            src_mask = src_mask & last_mask;
-        end
-    end
-
-    // rotate to the destination lanes: source lane p goes to lane (p + delta) mod StrbWidth;
-    // lanes at or above delta belong to the current destination word, the others to the next
-    assign rot_data_tmp = {axi_read_rsp_i.r.data, axi_read_rsp_i.r.data} << (r_cfg.delta * 8);
-    assign rot_data     = rot_data_tmp[2*DataWidth-1:DataWidth];
-    assign rot_mask_tmp = {src_mask, src_mask} << r_cfg.delta;
-    assign rot_mask     = rot_mask_tmp[2*StrbWidth-1:StrbWidth];
-    assign low_lanes    = '1 << r_cfg.delta;
-    assign w0_mask      = rot_mask &  low_lanes;
-    assign w1_mask      = rot_mask & ~low_lanes;
+    idma_route_realign #(
+        .DataWidth ( DataWidth )
+    ) i_realign (
+        .data_i       ( axi_read_rsp_i.r.data ),
+        .first_i      ( r_first               ),
+        .last_i       ( axi_read_rsp_i.r.last ),
+        .delta_i      ( r_cfg.delta           ),
+        .offset_i     ( r_cfg.offset          ),
+        .tailer_i     ( r_cfg.tailer          ),
+        .carry_i      ( r_carry               ),
+        .cmask_i      ( r_cmask               ),
+        .w0_data_o    ( w0_data               ),
+        .w0_strb_o    ( w0_be                 ),
+        .w1_data_o    ( w1_data               ),
+        .w1_strb_o    ( w1_be                 ),
+        .carry_data_o ( rot_data              )
+    );
 
     // w0: the current word, with the carry of the previous beat; w1: the next word, written
     // alone after the last beat
-    always_comb begin : proc_words
-        w0 = '{
-            addr: slot_addr_q[r_slot],
-            data: '0,
-            be:   slot_cmask_q[r_slot] | w0_mask,
-            tag:  r_cfg.tag,
-            aid:  r_cfg.aid
-        };
-        w1 = '{
-            addr: slot_addr_q[r_slot] + word_addr_t'(1),
-            data: '0,
-            be:   w1_mask,
-            tag:  r_cfg.tag,
-            aid:  r_cfg.aid
-        };
-        for (int unsigned i = 0; i < StrbWidth; i++) begin
-            if (slot_cmask_q[r_slot][i]) begin
-                w0.data[i] = slot_carry_q[r_slot][i];
-            end else if (w0_mask[i]) begin
-                w0.data[i] = rot_data[i];
-            end
-            if (w1_mask[i]) begin
-                w1.data[i] = rot_data[i];
-            end
-        end
-    end
+    assign w0 = '{
+        addr: r_addr,
+        data: w0_data,
+        be:   w0_be,
+        tag:  r_cfg.tag,
+        aid:  r_cfg.aid
+    };
+    assign w1 = '{
+        addr: r_addr + word_addr_t'(1),
+        data: w1_data,
+        be:   w1_be,
+        tag:  r_cfg.tag,
+        aid:  r_cfg.aid
+    };
 
-    assign need_w0 = (w0.be != '0) & ~half_q & ~r_cfg.discard;
-    assign need_w1 = axi_read_rsp_i.r.last & (w1_mask != '0) & ~r_cfg.discard;
+    assign need_w0 = (w0_be != '0) & ~half_q & ~r_cfg.discard;
+    assign need_w1 = axi_read_rsp_i.r.last & (w1_be != '0) & ~r_cfg.discard;
 
     // one write per cycle: a last beat that needs both words is taken in the second cycle
     // (AXI keeps the beat stable until it is taken); half_q marks w0 as written
@@ -317,161 +322,65 @@ module idma_route_axi_obi #(
         axi_read_req_o.r_ready  = r_ready;
     end
 
-    //--------------------------------------
-    // Slot state
-    //--------------------------------------
-    always_comb begin : proc_slots
-        slot_used_d  = slot_used_q;
-        slot_cfg_d   = slot_cfg_q;
-        slot_addr_d  = slot_addr_q;
-        slot_first_d = slot_first_q;
-        slot_carry_d = slot_carry_q;
-        slot_cmask_d = slot_cmask_q;
-
-        if (beat_hs) begin
-            slot_addr_d [r_slot] = slot_addr_q[r_slot] + word_addr_t'(1);
-            slot_first_d[r_slot] = 1'b0;
-            slot_carry_d[r_slot] = rot_data;
-            slot_cmask_d[r_slot] = w1_mask;
-            if (axi_read_rsp_i.r.last) begin
-                slot_used_d[r_slot] = 1'b0;
-            end
-        end
-
-        // the free slot is never the one of the beat
-        if (req_hs) begin
-            slot_used_d [free_slot] = 1'b1;
-            slot_cfg_d  [free_slot] = '{
-                delta:   first_word_addr[OffsetWidth-1:0],
-                offset:  offset_i,
-                tailer:  tailer_i,
-                tag:     tail_q,
-                aid:     ar_req_i.axi.ar_chan.id,
-                discard: discard_i
-            };
-            slot_addr_d [free_slot] = first_word_addr[AddrWidth-1:OffsetWidth];
-            slot_first_d[free_slot] = 1'b1;
-            slot_cmask_d[free_slot] = '0;
-        end
-    end
+    `FF(half_q, half_d, '0, clk_i, rst_ni)
 
     //--------------------------------------
     // OBI writes
     //--------------------------------------
-    fifo_v3 #(
-        .FALL_THROUGH ( 1'b0        ),
-        .DEPTH        ( WrFifoDepth ),
-        .dtype        ( wr_t        )
-    ) i_wr_fifo (
-        .clk_i      ( clk_i      ),
-        .rst_ni     ( rst_ni     ),
-        .flush_i    ( 1'b0       ),
-        .testmode_i ( testmode_i ),
-        .full_o     ( wr_full    ),
-        .empty_o    ( wr_empty   ),
-        .usage_o    ( /* NOT CONNECTED */ ),
-        .data_i     ( push_data  ),
-        .push_i     ( push       ),
-        .data_o     ( wr_head    ),
-        .pop_i      ( wr_pop     )
-    );
-
-    always_comb begin : proc_obi_write_req
-        obi_write_req_o         = '0;
-        obi_write_req_o.req     = ~wr_empty & ~wrsp_full;
-        obi_write_req_o.a.addr  = {wr_head.addr, {OffsetWidth{1'b0}}};
-        obi_write_req_o.a.we    = 1'b1;
-        obi_write_req_o.a.be    = wr_head.be;
-        obi_write_req_o.a.wdata = wr_head.data;
-        obi_write_req_o.a.aid   = wr_head.aid;
-        obi_write_req_o.rready  = 1'b1;
-    end
-
-    assign wr_pop = obi_write_req_o.req & obi_write_rsp_i.gnt;
-
-    // tag of every write granted, until its response
-    fifo_v3 #(
-        .FALL_THROUGH ( 1'b1       ),
-        .DEPTH        ( WrRspDepth ),
-        .dtype        ( tag_t      )
-    ) i_wr_rsp_fifo (
-        .clk_i      ( clk_i                   ),
-        .rst_ni     ( rst_ni                  ),
-        .flush_i    ( 1'b0                    ),
-        .testmode_i ( testmode_i              ),
-        .full_o     ( wrsp_full               ),
-        .empty_o    ( wrsp_empty              ),
-        .usage_o    ( /* NOT CONNECTED */     ),
-        .data_i     ( wr_head.tag             ),
-        .push_i     ( wr_pop                  ),
-        .data_o     ( rsp_tag                 ),
-        .pop_i      ( obi_write_rsp_i.rvalid  )
+    idma_route_obi_write #(
+        .DataWidth ( DataWidth   ),
+        .AddrWidth ( AddrWidth   ),
+        .AidWidth  ( AxiIdWidth  ),
+        .FifoDepth ( WrFifoDepth ),
+        .RspDepth  ( WrRspDepth  ),
+        .tag_t     ( tag_t       ),
+        .obi_req_t ( obi_req_t   ),
+        .obi_rsp_t ( obi_rsp_t   )
+    ) i_obi_write (
+        .clk_i           ( clk_i           ),
+        .rst_ni          ( rst_ni          ),
+        .testmode_i      ( testmode_i      ),
+        .push_i          ( push            ),
+        .full_o          ( wr_full         ),
+        .push_addr_i     ( push_data.addr  ),
+        .push_data_i     ( push_data.data  ),
+        .push_be_i       ( push_data.be    ),
+        .push_aid_i      ( push_data.aid   ),
+        .push_tag_i      ( push_data.tag   ),
+        .rsp_valid_o     ( wr_rsp_valid    ),
+        .rsp_tag_o       ( wr_rsp_tag      ),
+        .obi_write_req_o ( obi_write_req_o ),
+        .obi_write_rsp_i ( obi_write_rsp_i ),
+        .busy_o          ( wr_busy         )
     );
 
     //--------------------------------------
     // Transfers: tags and completion
     //--------------------------------------
-    always_comb begin : proc_tags
-        head_d       = head_q;
-        tail_d       = tail_q;
-        open_d       = open_q;
-        tag_busy_d   = tag_busy_q;
-        tag_issued_d = tag_issued_q;
-        tag_slast_d  = tag_slast_q;
+    idma_route_tags #(
+        .NumTags  ( NumTags                               ),
+        .MaxCount ( NumSlots + WrFifoDepth + WrRspDepth   )
+    ) i_tags (
+        .clk_i              ( clk_i            ),
+        .rst_ni             ( rst_ni           ),
+        .issue_i            ( req_hs           ),
+        .issue_last_i       ( last_i           ),
+        .issue_super_last_i ( super_last_i     ),
+        .issue_tag_o        ( issue_tag        ),
+        .issue_ready_o      ( tag_ok           ),
+        .wr_push_i          ( push             ),
+        .wr_push_tag_i      ( push_data.tag    ),
+        .burst_done_i       ( beat_last        ),
+        .burst_done_tag_i   ( r_cfg.tag        ),
+        .wr_done_i          ( wr_rsp_valid     ),
+        .wr_done_tag_i      ( wr_rsp_tag       ),
+        .rsp_valid_o        ( rsp_valid_o      ),
+        .rsp_ready_i        ( rsp_ready_i      ),
+        .rsp_super_last_o   ( rsp_super_last_o ),
+        .busy_o             ( tags_busy        )
+    );
 
-        if (req_hs) begin
-            tag_busy_d[tail_q] = 1'b1;
-            if (last_i) begin
-                tag_issued_d[tail_q] = 1'b1;
-                tag_slast_d [tail_q] = super_last_i;
-                tail_d               = next_tag(tail_q);
-                open_d               = 1'b0;
-            end else begin
-                open_d = 1'b1;
-            end
-        end
-
-        // the tag answered is never the one a burst is issued on: that one is still open or free
-        if (rsp_valid_o & rsp_ready_i) begin
-            tag_busy_d  [head_q] = 1'b0;
-            tag_issued_d[head_q] = 1'b0;
-            head_d               = next_tag(head_q);
-        end
-
-        // count: bursts issued and not fully received, writes queued and not answered
-        for (int unsigned t = 0; t < NumTags; t++) begin
-            tag_cnt_d[t] = tag_cnt_q[t]
-                + cnt_t'(req_hs                 && (tail_q        == tag_t'(t)))
-                + cnt_t'(push                   && (push_data.tag == tag_t'(t)))
-                - cnt_t'(beat_last              && (r_cfg.tag     == tag_t'(t)))
-                - cnt_t'(obi_write_rsp_i.rvalid && (rsp_tag       == tag_t'(t)));
-        end
-    end
-
-    assign rsp_valid_o      = tag_busy_q[head_q] & tag_issued_q[head_q] & (tag_cnt_q[head_q] == '0);
-    assign rsp_super_last_o = tag_slast_q[head_q];
-
-    assign busy_o = (|slot_used_q) | (|tag_busy_q) | ar_valid_q | ~wr_empty | ~wrsp_empty;
-
-    //--------------------------------------
-    // State
-    //--------------------------------------
-    `FF(slot_used_q,  slot_used_d,  '0, clk_i, rst_ni)
-    `FF(slot_cfg_q,   slot_cfg_d,   '0, clk_i, rst_ni)
-    `FF(slot_addr_q,  slot_addr_d,  '0, clk_i, rst_ni)
-    `FF(slot_first_q, slot_first_d, '0, clk_i, rst_ni)
-    `FF(slot_carry_q, slot_carry_d, '0, clk_i, rst_ni)
-    `FF(slot_cmask_q, slot_cmask_d, '0, clk_i, rst_ni)
-    `FF(head_q,       head_d,       '0, clk_i, rst_ni)
-    `FF(tail_q,       tail_d,       '0, clk_i, rst_ni)
-    `FF(open_q,       open_d,       '0, clk_i, rst_ni)
-    `FF(tag_busy_q,   tag_busy_d,   '0, clk_i, rst_ni)
-    `FF(tag_issued_q, tag_issued_d, '0, clk_i, rst_ni)
-    `FF(tag_slast_q,  tag_slast_d,  '0, clk_i, rst_ni)
-    `FF(tag_cnt_q,    tag_cnt_d,    '0, clk_i, rst_ni)
-    `FF(ar_q,         ar_d,         '0, clk_i, rst_ni)
-    `FF(ar_valid_q,   ar_valid_d,   '0, clk_i, rst_ni)
-    `FF(half_q,       half_d,       '0, clk_i, rst_ni)
+    assign busy_o = slots_busy | tags_busy | ar_valid_q | wr_busy;
 
     //--------------------------------------
     // Assertions
@@ -479,13 +388,7 @@ module idma_route_axi_obi #(
     `ASSERT_INIT(SlotsFitAxiId, SlotWidth <= AxiIdWidth)
     `ASSERT_INIT(SlotsAtLeastTwo, NumSlots >= 2)
     // every R beat carries the ID of a burst in flight
-    `ASSERT(RIdInFlight, axi_read_rsp_i.r_valid |-> (r_slot < NumSlots) && slot_used_q[r_slot],
+    `ASSERT(RIdInFlight, axi_read_rsp_i.r_valid |-> (r_slot < NumSlots) && r_used,
             clk_i, !rst_ni)
-    // every OBI response answers a granted write
-    `ASSERT(ObiRspExpected, obi_write_rsp_i.rvalid |-> ~wrsp_empty | wr_pop, clk_i, !rst_ni)
-    // counters never wrap
-    for (genvar t = 0; t < NumTags; t++) begin : gen_cnt_assert
-        `ASSERT(TagCntNoUnderflow, !(tag_cnt_q[t] == '0 && tag_cnt_d[t] == '1), clk_i, !rst_ni)
-    end
 
 endmodule
