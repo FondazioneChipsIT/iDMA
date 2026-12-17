@@ -195,13 +195,15 @@ module idma_route_axi_obi #(
         ar_in.axi.ar_chan.id  = axi_id_t'(free_slot);
     end
 
-    stream_register #(
+    // A spill register, not a stream_register: its ready_o depends on its state only. With a
+    // stream_register (ready_o = ready_i | ~valid_o), AR ready reached ready_o, and through the
+    // legalizer and the AR fall-through register of the backend, AR valid and AR payload. Two
+    // entries keep one AR per cycle.
+    spill_register #(
         .T ( read_meta_chan_t )
     ) i_ar_reg (
         .clk_i      ( clk_i                     ),
         .rst_ni     ( rst_ni                    ),
-        .clr_i      ( 1'b0                      ),
-        .testmode_i ( testmode_i                ),
         .valid_i    ( req_hs                    ),
         .ready_o    ( ar_free                   ),
         .data_i     ( ar_in                     ),
