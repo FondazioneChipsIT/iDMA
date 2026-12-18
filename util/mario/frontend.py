@@ -13,15 +13,22 @@ from mako.template import Template
 
 NUM_PROT_BITS = 3
 
+# Width of the transfer length and of the repetition counts in the 32-bit
+# register files: idma_inst32_top sizes its request (length, reps) from these
+# fields, so they set the request FIFOs, the ND midend counters and the
+# backend length. Writes to the bits above are dropped; they read as 0.
+NARROW_BITS = '15:0'
+
 
 def render_register(content: dict):
     """Render a register"""
+    content = {'bits': '31:0', **content}
     return '''    {{ name: "{name:}"
       desc: "{desc:}",
       swaccess: "rw",
       hwaccess: "hro",
       fields: [
-        {{ bits: "31:0",
+        {{ bits: "{bits:}",
           name: "{name:}",
           desc: "{desc:}",
           resval: "0"
@@ -54,13 +61,19 @@ def render_reg_hjson(fe_ids: dict, tpl_file: str) -> str:
         high_regs = []
         align_regs = []
 
+        # 32-bit register files: narrow length and repetitions (NARROW_BITS);
+        # the 64-bit ones concatenate a full low and a high word
+        is_32 = fe_ids[fe_id][0] == '32'
+        narrow = {'bits': NARROW_BITS} if is_32 else {}
+        narrow_txt = f' (bits {NARROW_BITS})' if is_32 else ''
+
         # lower registers are always present
         low_regs.append(render_register({'name': 'dst_addr_low',
             'desc': 'Low destination address'}))
         low_regs.append(render_register({'name': 'src_addr_low',
             'desc': 'Low source address'}))
         low_regs.append(render_register({'name': 'length_low',
-            'desc': 'Low transfer length in byte'}))
+            'desc': f'Low transfer length in byte{narrow_txt}', **narrow}))
 
         # lower ND register
         for d in range(2, int(fe_ids[fe_id][1]) + 1):
@@ -69,7 +82,7 @@ def render_reg_hjson(fe_ids: dict, tpl_file: str) -> str:
             low_regs.append(render_register({'name': f'src_stride_{d}_low',
                 'desc': f'Low source stride dimension {d}'}))
             low_regs.append(render_register({'name': f'reps_{d}_low',
-                'desc': f'Low number of repetitions dimension {d}'}))
+                'desc': f'Low number of repetitions dimension {d}{narrow_txt}', **narrow}))
 
         # higher register depends on the bit-width: 32-bit-case just add alignment marks
         if fe_ids[fe_id][0] == '32':
