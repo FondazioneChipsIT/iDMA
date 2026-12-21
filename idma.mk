@@ -35,6 +35,11 @@ IDMA_BACKEND_IDS := $(IDMA_BASE_IDS) $(IDMA_OCCAMY_IDS) $(IDMA_ADD_IDS)
 
 # generated frontends
 IDMA_BASE_FE_IDS := reg32_3d reg64_2d reg64_1d
+
+# platform of the register files: the widths of their fields and whether the
+# user registers exist, from src/frontend/reg/cfg/$(IDMA_FE_PLATFORM).hjson
+# (pulp: the PULP cluster; generic: full widths, user registers)
+IDMA_FE_PLATFORM ?= pulp
 IDMA_ADD_FE_IDS  ?=
 IDMA_FE_IDS      := $(IDMA_BASE_FE_IDS) $(IDMA_ADD_FE_IDS)
 
@@ -110,7 +115,7 @@ IDMA_RTL_FILES  := $(IDMA_RTL_DIR)/idma_transport_layer \
 IDMA_VSIM_DIR   := $(IDMA_ROOT)/target/sim/vsim
 
 define idma_gen
-	$(PYTHON) $(IDMA_GEN) --entity $1 --tpl $2 --db $3 --ids $4 --fids $5 > $6
+	$(PYTHON) $(IDMA_GEN) --entity $1 --tpl $2 --db $3 --ids $4 --fids $5 $(if $(filter reg_%,$1),--fe-cfg $(IDMA_FE_CFG)) > $6
 endef
 
 $(IDMA_RTL_DIR)/idma_transport_layer_%.sv: $(IDMA_GEN) $(IDMA_GEN_SRC) $(IDMA_ROOT)/src/backend/tpl/idma_transport_layer.sv.tpl $(IDMA_DB_FILES)
@@ -163,8 +168,19 @@ IDMA_FE_DIR      := $(IDMA_ROOT)/src/frontend
 IDMA_FE_REGS     := desc64
 IDMA_FE_REGS     += $(IDMA_FE_IDS)
 
+# platform file of the register files, and a stamp that changes with it, so
+# that another IDMA_FE_PLATFORM regenerates them
+IDMA_FE_CFG      := $(IDMA_FE_DIR)/reg/cfg/$(IDMA_FE_PLATFORM).hjson
+IDMA_FE_STAMP    := $(IDMA_RTL_DIR)/.idma_fe_platform
+ifeq ($(wildcard $(IDMA_FE_CFG)),)
+  $(error no platform file $(IDMA_FE_CFG) for IDMA_FE_PLATFORM=$(IDMA_FE_PLATFORM))
+endif
+ifneq ($(shell cat $(IDMA_FE_STAMP) 2>/dev/null),$(IDMA_FE_PLATFORM))
+  $(shell mkdir -p $(IDMA_RTL_DIR) && echo $(IDMA_FE_PLATFORM) > $(IDMA_FE_STAMP))
+endif
+
 # customize the HJSON
-$(IDMA_RTL_DIR)/idma_%.hjson: $(IDMA_GEN) $(IDMA_GEN_SRC) $(IDMA_FE_DIR)/reg/tpl/idma_reg.hjson.tpl
+$(IDMA_RTL_DIR)/idma_%.hjson: $(IDMA_GEN) $(IDMA_GEN_SRC) $(IDMA_FE_DIR)/reg/tpl/idma_reg.hjson.tpl $(IDMA_FE_CFG) $(IDMA_FE_STAMP)
 	$(call idma_gen,reg_hjson,$(IDMA_FE_DIR)/reg/tpl/idma_reg.hjson.tpl,,,$*,$@)
 
 IDMA_REG_CUST_ALL += $(foreach Y,$(IDMA_FE_IDS),$(IDMA_RTL_DIR)/idma_$Y.hjson)
@@ -182,7 +198,7 @@ $(IDMA_RTL_DIR)/idma_%_reg_pkg.sv $(IDMA_RTL_DIR)/idma_%_reg_top.sv: $(IDMA_REG_
 	    $(PYTHON) $(IDMA_REGTOOL) $(IDMA_RTL_DIR)/idma_$*.hjson -t $(IDMA_RTL_DIR) -r; \
 	fi
 
-$(IDMA_RTL_DIR)/idma_%_top.sv: $(IDMA_GEN) $(IDMA_FE_DIR)/reg/tpl/idma_reg.sv.tpl
+$(IDMA_RTL_DIR)/idma_%_top.sv: $(IDMA_GEN) $(IDMA_GEN_SRC) $(IDMA_FE_DIR)/reg/tpl/idma_reg.sv.tpl $(IDMA_FE_CFG) $(IDMA_FE_STAMP)
 	$(call idma_gen,reg_top,$(IDMA_FE_DIR)/reg/tpl/idma_reg.sv.tpl,,,$*,$@)
 
 $(IDMA_HTML_DIR)/regs/idma_%.html: $(IDMA_HTML_DIR)/regs/reg_html.css $(IDMA_REG_CUST_ALL)
@@ -202,6 +218,7 @@ idma_reg_clean:
 	rm -f  $(IDMA_RTL_DIR)/*_reg_pkg.sv
 	rm -f  $(IDMA_RTL_DIR)/Bender.yml
 	rm -f  $(IDMA_RTL_DIR)/*.hjson
+	rm -f  $(IDMA_FE_STAMP)
 	rm -f  $(IDMA_REG_CUST_ALL)
 
 # assemble the required files

@@ -1,0 +1,20 @@
+// Copyright 2026 ETH Zurich and University of Bologna.
+// Solderpad Hardware License, Version 0.51, see LICENSE for details.
+// SPDX-License-Identifier: SHL-0.51
+
+// Register files with the full widths: every field as wide as the word of its
+// frontend (32 bits for reg32_*, 64 for reg64_*), user registers present.
+// Select it with IDMA_FE_PLATFORM=generic.
+//
+// A platform file has one entry per frontend ID (reg<word>_<dims>d), with any
+// of these keys, widths in bits; a key left out keeps the value below.
+//   length_bits  transfer length                    1..64, default the word
+//   reps_bits    repetitions of each dimension > 1  1..64, default the word
+//   addr_bits    source and destination address     1..64, default the word
+//   stride_bits  strides of each dimension > 1      1..64, default the word
+//   user_bits    user field; 0: no user registers   0..64, default 64
+// A field of up to 32 bits takes the register <name>_low; a wider one also
+// <name>_high, with the bits above 32. The offsets do not depend on the
+// widths: a register that is not generated leaves its offset unused.
+{
+}

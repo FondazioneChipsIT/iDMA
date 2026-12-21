@@ -20,7 +20,7 @@ from mario.backend import render_backend
 from mario.wave import render_vsim_wave
 from mario.synth import render_synth_wrapper
 from mario.testbench import render_testbench
-from mario.frontend import render_reg_hjson, render_reg_top
+from mario.frontend import read_fe_cfg, render_reg_hjson, render_reg_top
 from mario.tracer import render_tracer
 
 GENABLE_ENTITIES = ['transport', 'legalizer', 'backend', 'vsim_wave', 'testbench', 'synth_wrapper',
@@ -46,6 +46,8 @@ def main():
     parser.add_argument('--ids', dest='ids', nargs='*', help='configuration IDs')
     parser.add_argument('--fids', dest='fids', nargs='*', help='frontend IDs')
     parser.add_argument('--db', dest='db', nargs='*', help='Database files')
+    parser.add_argument('--fe-cfg', dest='fe_cfg', default='',
+        help='Platform file of the register files (src/frontend/reg/cfg); none: the defaults')
     parser.add_argument('--tpl', dest='tpl', required=True, help='Template file')
     args = parser.parse_args()
 
@@ -68,9 +70,9 @@ def main():
     elif args.entity == 'testbench':
         print(render_testbench(protocol_ids, protocol_db, args.tpl))
     elif args.entity == 'reg_hjson':
-        print(render_reg_hjson(frontend_ids, args.tpl))
+        print(render_reg_hjson(frontend_ids, args.tpl, read_fe_cfg(args.fe_cfg)))
     elif args.entity == 'reg_top':
-        print(render_reg_top(frontend_ids, args.tpl))
+        print(render_reg_top(frontend_ids, args.tpl, read_fe_cfg(args.fe_cfg)))
     elif args.entity == 'tracer':
         print(render_tracer(protocol_ids, protocol_db, args.tpl))
     else:

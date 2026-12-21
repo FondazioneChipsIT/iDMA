@@ -6,6 +6,21 @@
 // - Michael Rogenmoser <michaero@iis.ee.ethz.ch>
 // - Thomas Benz <tbenz@iis.ee.ethz.ch>
 
+/// Widths of the fields of the register file idma_${identifier}, set at generation by the
+/// platform file (src/frontend/reg/cfg/<platform>.hjson, IDMA_FE_PLATFORM in idma.mk)
+package idma_${identifier}_cfg_pkg;
+  /// Transfer length
+  localparam int unsigned LengthWidth  = ${widths['length_bits']};
+  /// Repetitions of each dimension above 1
+  localparam int unsigned RepsWidth    = ${widths['reps_bits']};
+  /// Source and destination address
+  localparam int unsigned AddrWidth    = ${widths['addr_bits']};
+  /// Strides of each dimension above 1
+  localparam int unsigned StrideWidth  = ${widths['stride_bits']};
+  /// User field; 0: no user registers, the user field of the requests is 0
+  localparam int unsigned UserRegWidth = ${widths['user_bits']};
+endpackage
+
 /// Description: Register-based front-end for iDMA
 module idma_${identifier} #(
   /// Number of configuration register ports
@@ -107,15 +122,15 @@ module idma_${identifier} #(
         arb_valid[i] = read_happens;
     end
 
-    // user field: generate-time selection so the wide slice is only
-    // elaborated when UserWidth > 32 (avoids unsigned underflow in the index)
+    // user field: the user registers, extended or cut to UserWidth
     logic [UserWidth-1:0] user_field;
 
-    if (UserWidth > 32) begin : gen_user_wide
-      assign user_field = {dma_reg2hw[i].user_high.q, dma_reg2hw[i].user_low.q[UserWidth-33:0]};
-    end else begin : gen_user_narrow
-      assign user_field = dma_reg2hw[i].user_low.q[UserWidth-1:0];
-    end
+% if widths['user_bits'] == 0:
+    // no user registers in this register file
+    assign user_field = '0;
+% else:
+    assign user_field = UserWidth'(${value('user', 'user_bits')});
+% endif
 
     // assign request struct
     always_comb begin : proc_hw_req_conv
@@ -123,15 +138,9 @@ module idma_${identifier} #(
       arb_dma_req[i] = '0;
 
       // address and length
-% if bit_width == '32':
-      arb_dma_req[i]${sep}length   = dma_reg2hw[i].length_low.q;
-      arb_dma_req[i]${sep}src_addr = dma_reg2hw[i].src_addr_low.q;
-      arb_dma_req[i]${sep}dst_addr = dma_reg2hw[i].dst_addr_low.q;
-% else:
-      arb_dma_req[i]${sep}length   = {dma_reg2hw[i].length_high.q,   dma_reg2hw[i].length_low.q};
-      arb_dma_req[i]${sep}src_addr = {dma_reg2hw[i].src_addr_high.q, dma_reg2hw[i].src_addr_low.q};
-      arb_dma_req[i]${sep}dst_addr = {dma_reg2hw[i].dst_addr_high.q, dma_reg2hw[i].dst_addr_low.q};
-% endif
+      arb_dma_req[i]${sep}length   = ${value('length', 'length_bits')};
+      arb_dma_req[i]${sep}src_addr = ${value('src_addr', 'addr_bits')};
+      arb_dma_req[i]${sep}dst_addr = ${value('dst_addr', 'addr_bits')};
 
       // user field
       arb_dma_req[i]${sep}user = user_field;
@@ -158,18 +167,9 @@ module idma_${identifier} #(
 % if num_dim != 1:
       // ND connections
 % for nd in range(0, num_dim-1):
-% if bit_width == '32':
-      arb_dma_req[i].d_req[${nd}].reps = dma_reg2hw[i].reps_${nd+2}_low.q;
-      arb_dma_req[i].d_req[${nd}].src_strides = dma_reg2hw[i].src_stride_${nd+2}_low.q;
-      arb_dma_req[i].d_req[${nd}].dst_strides = dma_reg2hw[i].dst_stride_${nd+2}_low.q;
-% else:
-      arb_dma_req[i].d_req[${nd}].reps = {dma_reg2hw[i].reps_${nd+2}_high.q,
-                                      dma_reg2hw[i].reps_${nd+2}_low.q };
-      arb_dma_req[i].d_req[${nd}].src_strides = {dma_reg2hw[i].src_stride_${nd+2}_high.q,
-                                             dma_reg2hw[i].src_stride_${nd+2}_low.q};
-      arb_dma_req[i].d_req[${nd}].dst_strides = {dma_reg2hw[i].dst_stride_${nd+2}_high.q,
-                                             dma_reg2hw[i].dst_stride_${nd+2}_low.q};
-% endif
+      arb_dma_req[i].d_req[${nd}].reps        = ${value('reps_%d' % (nd+2), 'reps_bits')};
+      arb_dma_req[i].d_req[${nd}].src_strides = ${value('src_stride_%d' % (nd+2), 'stride_bits')};
+      arb_dma_req[i].d_req[${nd}].dst_strides = ${value('dst_stride_%d' % (nd+2), 'stride_bits')};
 % endfor
 
       // Disable higher dimensions
