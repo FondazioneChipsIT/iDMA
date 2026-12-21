@@ -248,15 +248,14 @@ module idma_inst32_top #(
   dma_regs_rsp_t [NumRegs-1:0] dma_regs_rsp;
 
   // iDMA struct definitions
-  // Length and repetition widths follow the register file (util/mario/frontend.py,
-  // NARROW_BITS): the request FIFOs, the ND midend counters and the backend length
-  // are no wider than what software can program
-  localparam int unsigned TFLenWidth =
-    $bits(idma_reg32_3d_reg_pkg::idma_reg32_3d_reg2hw_length_low_reg_t);
+  // Length, repetition and stride widths follow the register file, which the platform
+  // file sets at generation (src/frontend/reg/cfg, IDMA_FE_PLATFORM in idma.mk): the
+  // request FIFOs, the ND midend counters and the backend length are no wider than
+  // what software can program
+  localparam int unsigned TFLenWidth = idma_reg32_3d_cfg_pkg::LengthWidth;
   localparam int unsigned NumDim = 32'd3;  // Support 2D midend for 2D transfers
-  localparam int unsigned RepWidth =
-    $bits(idma_reg32_3d_reg_pkg::idma_reg32_3d_reg2hw_reps_2_low_reg_t);
-  localparam int unsigned StrideWidth = 32'd32;
+  localparam int unsigned RepWidth = idma_reg32_3d_cfg_pkg::RepsWidth;
+  localparam int unsigned StrideWidth = idma_reg32_3d_cfg_pkg::StrideWidth;
   typedef logic [TFLenWidth-1:0] tf_len_t;
   typedef logic [RepWidth-1:0]   reps_t;
   typedef logic [StrideWidth-1:0] strides_t;
