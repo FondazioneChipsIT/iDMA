@@ -13,8 +13,16 @@
 //   addr_bits    source and destination address     1..64, default the word
 //   stride_bits  strides of each dimension > 1      1..64, default the word
 //   user_bits    user field; 0: no user registers   0..64, default 64
+//   user_low_bits  bits of the user field in user_low 1..32, default 32
+//   stream_regs    status, next_id and done_id registers 1..16, default 2:
+//                  one per stream of the instance at most
 // A field of up to 32 bits takes the register <name>_low; a wider one also
-// <name>_high, with the bits above 32. The offsets do not depend on the
-// widths: a register that is not generated leaves its offset unused.
+// <name>_high, with the bits above 32. The user field splits at user_low_bits
+// instead: user_low holds bits user_low_bits-1:0, user_high the rest above
+// them (at most 32 bits), if any. The offsets do not depend on the
+// widths: a register that is not generated leaves its offset unused. The user
+// registers follow done_id: user_high at 0x04 + 12 * stream_regs (0x1C with
+// 2, 0xC4 with 16), user_low 4 bytes above; the transfer registers start at
+// 0xD0 whatever stream_regs.
 {
 }

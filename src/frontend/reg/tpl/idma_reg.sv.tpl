@@ -19,6 +19,8 @@ package idma_${identifier}_cfg_pkg;
   localparam int unsigned StrideWidth  = ${widths['stride_bits']};
   /// User field; 0: no user registers, the user field of the requests is 0
   localparam int unsigned UserRegWidth = ${widths['user_bits']};
+  /// Bits of the user field in user_low, from bit 0; user_high holds the rest above them
+  localparam int unsigned UserLowWidth = ${widths['user_low_bits']};
 endpackage
 
 /// Description: Register-based front-end for iDMA
@@ -61,9 +63,9 @@ module idma_${identifier} #(
   input  logic                 [NumStreams-1:0] midend_busy_i
 );
 
-  /// Maximum number of streams is set to 16. It can be enlarged, but the register file
-  /// needs to be adapted too. It's set to 2 here to avoid binding to 0 useless registers in the pulp_cluster instance
-  localparam int unsigned MaxNumStreams = 32'd2;
+  /// Streams the register file has status, next_id and done_id registers for: stream_regs
+  /// of the platform file (src/frontend/reg/cfg), at most 16
+  localparam int unsigned MaxNumStreams = 32'd${widths['stream_regs']};
   localparam int unsigned ArbIdxWidth = cf_math_pkg::idx_width(NumRegs);
   logic [ArbIdxWidth-1:0] arb_idx;
 

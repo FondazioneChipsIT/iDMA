@@ -1,0 +1,28 @@
+// Copyright 2026 ETH Zurich and University of Bologna.
+// Solderpad Hardware License, Version 0.51, see LICENSE for details.
+// SPDX-License-Identifier: SHL-0.51
+
+// Register files of MAGIA (FondazioneChipsIT/MAGIA): each tile instantiates
+// idma_reg32_3d directly, once per channel (hw/tile/idma_axi_obi_transfer_ch.sv),
+// with the widths of hw/tile/magia_tile_pkg.sv. Select it with
+// IDMA_FE_PLATFORM=magia.
+//
+// Widths in bits, see generic.hjson for the keys and their defaults.
+{
+  reg32_3d: {
+    // iDMA_TFLenWidth, iDMA_RepWidth, iDMA_AddrWidth, iDMA_StrideWidth
+    length_bits: 32
+    reps_bits:   32
+    addr_bits:   32
+    stride_bits: 32
+    // iDMA_UserWidth = ADDR_W + COLLECTIVE_OP_W: the collective operation in
+    // bits 3:0 (user_low, IDMA_COLLECTIVE_SEL at 0xC8; 0 unicast, 1 multicast),
+    // the multicast mask in bits 35:4 (user_high, IDMA_MULTICAST_MASK at 0xC4),
+    // as the MAGIA SDK writes them (magia-sdk/targets/magia/include/regs/tile_ctrl.h)
+    user_bits:     36
+    user_low_bits: 4
+    // 16 status, next_id and done_id registers, as in MAGIA's iDMA: the SDK
+    // has NEXT_ID at 0x44, DONE_ID at 0x84, and the user registers at 0xC4/0xC8
+    stream_regs:   16
+  }
+}
