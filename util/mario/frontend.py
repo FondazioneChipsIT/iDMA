@@ -29,11 +29,25 @@ WIDTH_KEYS = {
     'addr_bits':   (1, 64, None),
     'stride_bits': (1, 64, None),
     'user_bits':   (0, 64, 64),
+    # bits of the user field held by user_low, from bit 0; user_high holds the
+    # rest, above them (at most 32 bits)
+    'user_low_bits': (1, 32, 32),
+    # registers of each of status, next_id and done_id: one per stream, the
+    # streams of the instance at most; the user registers follow them
+    'stream_regs': (1, 16, 2),
 }
 
-# Offsets of the user registers, before the transfer registers
-USER_HIGH_OFFSET = 0x1C
-USER_LOW_OFFSET = 0x20
+# Offset of the first status register; status, next_id and done_id follow
+# each other, stream_regs registers each, then user_high and user_low. With 16
+# stream registers user_low ends right below FIELDS_BASE.
+STATUS_BASE = 0x04
+
+
+def user_offsets(stream_regs: int) -> tuple:
+    """Offsets of user_high and user_low after stream_regs registers of each of
+    status, next_id and done_id: 0x1C and 0x20 with 2, 0xC4 and 0xC8 with 16"""
+    high = STATUS_BASE + 3 * 4 * stream_regs
+    return high, high + 4
 
 
 def read_fe_cfg(cfg_file: str) -> dict:
@@ -62,6 +76,13 @@ def fe_widths(fe_id: str, word: str, fe_cfg: dict) -> dict:
             print(f'{fe_id}: {key} = {value}, expected {low} to {high}', file=sys.stderr)
             sys.exit(-1)
         widths[key] = value
+    # user_low holds the low user_low_bits of the user field, user_high the rest
+    widths['user_low_bits'] = min(widths['user_low_bits'], widths['user_bits'])
+    if widths['user_bits'] - widths['user_low_bits'] > REG_BITS:
+        print(f'{fe_id}: user_bits = {widths["user_bits"]} with user_low_bits = '
+              f'{widths["user_low_bits"]} leaves more than {REG_BITS} bits to user_high',
+              file=sys.stderr)
+        sys.exit(-1)
     return widths
 
 
@@ -97,17 +118,19 @@ def render_field(name: str, desc: str, width: int, offset: int) -> str:
     return regs
 
 
-def render_user(width: int) -> str:
-    """Render the user registers: none, low, or high and low"""
+def render_user(width: int, low: int, stream_regs: int) -> str:
+    """Render the user registers: none, low, or high and low. user_low holds bits
+    low-1:0 of the user field, user_high bits width-1:low"""
+    high_offset, low_offset = user_offsets(stream_regs)
     regs = ''
-    if width > REG_BITS:
+    if width > low:
         regs += render_register({'name': 'user_high',
-            'desc': 'User field, bits above 32', 'bits': f'{width-REG_BITS-1}:0'})
+            'desc': f'User field, bits {width-1}:{low}', 'bits': f'{width-low-1}:0'})
     if width > 0:
-        regs = f'    {{ skipto: "{hex(USER_HIGH_OFFSET)}" }},\n' + regs if regs else regs
-        regs += f'    {{ skipto: "{hex(USER_LOW_OFFSET)}" }},\n'
-        regs += render_register({'name': 'user_low', 'desc': 'User field, bits 31:0',
-            'bits': f'{min(width, REG_BITS)-1}:0'})
+        regs = f'    {{ skipto: "{hex(high_offset)}" }},\n' + regs if regs else regs
+        regs += f'    {{ skipto: "{hex(low_offset)}" }},\n'
+        regs += render_register({'name': 'user_low', 'desc': f'User field, bits {low-1}:0',
+            'bits': f'{low-1}:0'})
     return regs
 
 
@@ -168,7 +191,9 @@ def render_reg_hjson(fe_ids: dict, tpl_file: str, fe_cfg: dict) -> str:
         context = {
             'identifier': fe_id,
             'params': params,
-            'user_registers': render_user(widths['user_bits']),
+            'user_registers': render_user(widths['user_bits'], widths['user_low_bits'],
+                                          widths['stream_regs']),
+            'stream_regs': widths['stream_regs'],
             'registers': regs,
             'dim_range': f'{10+num_dim_bits}:10',
             'src_prot_range': f'{10+num_dim_bits+NUM_PROT_BITS}:{10+num_dim_bits+1}',
@@ -202,7 +227,9 @@ def render_reg_top(fe_ids: dict, tpl_file: str, fe_cfg: dict) -> str:
         def value(name: str, key: str) -> str:
             """The value of a field: its low register, below its high one if any"""
             low = f'dma_reg2hw[i].{name}_low.q'
-            if widths[key] > REG_BITS:
+            # the user field splits at user_low_bits, the others at 32 bits
+            split = widths['user_low_bits'] if key == 'user_bits' else REG_BITS
+            if widths[key] > split:
                 return f'{{dma_reg2hw[i].{name}_high.q, {low}}}'
             return low
 
