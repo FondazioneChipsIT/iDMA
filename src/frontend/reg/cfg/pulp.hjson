@@ -1,0 +1,23 @@
+// Copyright 2026 ETH Zurich and University of Bologna.
+// Solderpad Hardware License, Version 0.51, see LICENSE for details.
+// SPDX-License-Identifier: SHL-0.51
+
+// Register files of the PULP cluster (idma_inst32_top, frontend reg32_3d).
+// Select it with IDMA_FE_PLATFORM=pulp (the default is generic.hjson).
+//
+// Widths in bits, see generic.hjson for the keys and their defaults. A
+// frontend not listed here gets the defaults.
+{
+  reg32_3d: {
+    // the SDK HAL (idma_v2.h) takes the length as unsigned short; Deeploy
+    // splits longer 1D transfers and keeps rows within 65 535 bytes
+    length_bits: 16
+    reps_bits:   16
+    // AXI_ADDR_WIDTH of the cluster
+    addr_bits:   32
+    stride_bits: 32
+    // no user registers: PULP does not need them; the AXI user field of the
+    // DMA requests then carries 0
+    user_bits:   0
+  }
+}

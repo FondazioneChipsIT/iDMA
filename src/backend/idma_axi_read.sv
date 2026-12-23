@@ -7,6 +7,7 @@
 // - Tobias Senti <tsenti@ethz.ch>
 
 `include "common_cells/registers.svh"
+`include "common_cells/assertions.svh"
 
 /// Implementing the AXI4 read task in the iDMA transport layer.
 module idma_axi_read #(
@@ -83,6 +84,14 @@ module idma_axi_read #(
     // hold one bit state: it this the first read?
     logic first_r_d, first_r_q;
 
+    // beat counter of the current read burst. The last beat is taken from this count and the
+    // burst length (`r_dp_req_i.num_beats`), not from RLAST, so that RREADY does not depend
+    // combinationally on RLAST: AXI4 allows no combinational path from an input to an output.
+    axi_pkg::len_t r_beat_cnt_d, r_beat_cnt_q;
+    logic          r_last;
+    // an R beat is transferred
+    logic          r_hs;
+
     // in mask is write aligned: it is the result of the read aligned in mask
     // that is shifted together with the data in the barrel shifter
     strb_t mask_in;
@@ -114,6 +123,19 @@ module idma_axi_read #(
 
 
     //--------------------------------------
+    // Beat counter
+    //--------------------------------------
+    assign r_last = (r_beat_cnt_q == r_dp_req_i.num_beats);
+    assign r_hs   = read_rsp_i.r_valid & read_req_o.r_ready;
+
+    always_comb begin : proc_beat_counter
+        r_beat_cnt_d = r_beat_cnt_q;
+        if (r_hs) begin
+            r_beat_cnt_d = r_last ? '0 : r_beat_cnt_q + 'd1;
+        end
+    end
+
+    //--------------------------------------
     // In mask generation
     //--------------------------------------
     // in the case of unaligned reads -> not all data is valid
@@ -125,7 +147,7 @@ module idma_axi_read #(
             read_aligned_in_mask & r_first_mask : read_aligned_in_mask;
         // is last word in write burst: some bytes at the end may be invalid
         if (r_dp_req_i.tailer != '0) begin
-            read_aligned_in_mask = read_rsp_i.r.last ?
+            read_aligned_in_mask = r_last ?
                 read_aligned_in_mask & r_last_mask : read_aligned_in_mask;
         end
     end
@@ -150,10 +172,10 @@ module idma_axi_read #(
     // controls the next state of the read flag
     always_comb begin : proc_first_read
         // sticky is first bit for read
-        if (!read_rsp_i.r.last & read_rsp_i.r_valid & read_req_o.r_ready) begin
+        if (!r_last & read_rsp_i.r_valid & read_req_o.r_ready) begin
             // new transfer has started
             first_r_d = 1'b0;
-        end else if (read_rsp_i.r.last & read_rsp_i.r_valid & read_req_o.r_ready) begin
+        end else if (r_last & read_rsp_i.r_valid & read_req_o.r_ready) begin
             // finish read burst
             first_r_d = 1'b1;
         end else begin
@@ -174,15 +196,15 @@ module idma_axi_read #(
 
     // r_dp_ready_o is triggered by the last element arriving from the read
     assign r_dp_ready_o = r_dp_valid_i & r_dp_ready_i &
-                          read_rsp_i.r.last & read_rsp_i.r_valid & in_ready;
+                          r_last & read_rsp_i.r_valid & in_ready;
 
     // connect r_dp response payload
     assign r_dp_rsp_o.resp  = read_rsp_i.r.resp;
-    assign r_dp_rsp_o.last  = read_rsp_i.r.last;
+    assign r_dp_rsp_o.last  = r_last;
     assign r_dp_rsp_o.first = first_r_q;
 
     // r_dp_valid_o is triggered once the last element is here or an error occurs
-    assign r_dp_valid_o = read_rsp_i.r_valid & in_ready & (read_rsp_i.r.last
+    assign r_dp_valid_o = read_rsp_i.r_valid & in_ready & (r_last
         | (|read_rsp_i.r.resp));
 
     assign r_chan_ready_o = read_req_o.r_ready;
@@ -202,5 +224,14 @@ module idma_axi_read #(
     // State
     //--------------------------------------
     `FF(first_r_q,     first_r_d,     '1, clk_i, rst_ni)
+    `FF(r_beat_cnt_q,  r_beat_cnt_d,  '0, clk_i, rst_ni)
+
+    //--------------------------------------
+    // Assertions
+    //--------------------------------------
+    // the subordinate must send RLAST on the beat the count says is the last one. Checked on
+    // accepted beats only: while a beat waits, `r_dp_req_i` may still describe a transfer of
+    // another protocol (RREADY is low then, as the transport layer gates `r_dp_ready_i`).
+    `ASSERT(RLastMatchesBeatCount, r_hs |-> (read_rsp_i.r.last == r_last), clk_i, !rst_ni)
 
 endmodule

@@ -56,6 +56,10 @@ module idma_backend_synth_${name_uniqueifier} #(
     parameter bit          HardwareLegalizer   = 1'b1,
     /// Reject zero-length transfers
     parameter bit          RejectZeroTransfers = 1'b1,
+    /// Route the read data by AXI ID (AXI read and OBI write backends only)
+    parameter bit          RouteReadsById      = 1'b0,
+    /// Route the write responses by AXI ID (AXI write backends without RouteReadsById only)
+    parameter bit          RouteWritesById     = 1'b0,
     /// Should the error handler be present?
     parameter bit          ErrorHandling       = 1'b\
 % if one_read_port and one_write_port and ('axi' in used_read_protocols) and ('axi' in used_write_protocols):
@@ -117,6 +121,7 @@ module idma_backend_synth_${name_uniqueifier} #(
     input  logic                   req_src_reduce_len_i,
     input  logic                   req_dst_reduce_len_i,
     input  logic                   req_last_i,
+    input  user_t                  req_user_i,
 
     output logic                   rsp_valid_o,
     input  logic                   rsp_ready_i,
@@ -175,8 +180,9 @@ ${database[protocol]['typedefs']}
     /// 1D iDMA request type:
     /// - `length`: the length of the transfer in bytes
     /// - `*_addr`: the source / target byte addresses of the transfer
+    /// - `user`: the AXI user field of the transfer, sent on AW
     /// - `opt`: the options field
-    `IDMA_TYPEDEF_REQ_T(idma_req_t, tf_len_t, addr_t, options_t)
+    `IDMA_TYPEDEF_REQ_T(idma_req_t, tf_len_t, addr_t, options_t, user_t)
 
     /// 1D iDMA response payload:
     /// - `cause`: the AXI response
@@ -300,6 +306,8 @@ ${p}_${database[p]['write_meta_channel']}_width\
         .RAWCouplingAvail     ( RAWCouplingAvail        ),
         .HardwareLegalizer    ( HardwareLegalizer       ),
         .RejectZeroTransfers  ( RejectZeroTransfers     ),
+        .RouteReadsById       ( RouteReadsById          ),
+        .RouteWritesById      ( RouteWritesById         ),
         .ErrorCap             ( ErrorCap                ),
         .idma_req_t           ( idma_req_t              ),
         .idma_rsp_t           ( idma_rsp_t              ),
@@ -387,6 +395,7 @@ ${p}_${database[p]['write_meta_channel']}_width\
     assign idma_req.opt.beo.decouple_rw    = req_decouple_rw_i;
     assign idma_req.opt.beo.decouple_aw    = req_decouple_aw_i;
     assign idma_req.opt.last               = req_last_i;
+    assign idma_req.user                   = req_user_i;
 
     assign rsp_cause_o      = idma_rsp.pld.cause;
     assign rsp_err_type_o   = idma_rsp.pld.err_type;

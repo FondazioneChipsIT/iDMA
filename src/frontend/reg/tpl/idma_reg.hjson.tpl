@@ -68,7 +68,7 @@ ${params}
         desc: "DMA Status",
         swaccess: "ro",
         hwaccess: "hwo",
-        count: "2",
+        count: "${stream_regs}",
         cname: "status",
         hwext: "true",
         compact: "false",
@@ -86,7 +86,7 @@ ${params}
         swaccess: "ro",
         hwaccess: "hrw",
         hwre: "true",
-        count: "2",
+        count: "${stream_regs}",
         cname: "next_id",
         hwext: "true",
         compact: "false",
@@ -103,7 +103,7 @@ ${params}
         desc: "Get ID of finished transactions.",
         swaccess: "ro",
         hwaccess: "hwo",
-        count: "2",
+        count: "${stream_regs}",
         cname: "done_id",
         hwext: "true",
         compact: "false",
@@ -115,30 +115,6 @@ ${params}
         ]
       }
     },
-    {
-      name: "user_high",
-      desc: "32 bits user field for custom addition",
-      swaccess: "rw",
-      hwaccess: "hro",
-      fields: [
-        { bits: "31:0",
-          name: "user",
-          desc: "32 bits user field for custom addition"
-        }
-      ]
-    },  
-    {
-      name: "user_low",
-      desc: "32 bits user field for custom addition",
-      swaccess: "rw",
-      hwaccess: "hro",
-      fields: [
-        { bits: "31:0",
-          name: "user",
-          desc: "32 bits user field for custom addition"
-        }
-      ]
-    },  
-${registers}
+${user_registers}${registers}
   ]
 }

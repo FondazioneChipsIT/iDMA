@@ -50,8 +50,14 @@ sources:
       - src/backend/idma_legalizer_pow2_splitter.sv
       - src/backend/idma_obi_read.sv
       - src/backend/idma_obi_write.sv
+      - src/backend/idma_route_obi_write.sv
+      - src/backend/idma_route_realign.sv
+      - src/backend/idma_route_slots.sv
+      - src/backend/idma_route_tags.sv
       - src/backend/idma_tilelink_read.sv
       - src/backend/idma_tilelink_write.sv
+      # Level 2
+      - src/backend/idma_route_axi_obi.sv
 
   # Generated content
   - target: rtl
@@ -83,6 +89,7 @@ sources:
       - src/frontend/desc64/idma_desc64_reader_gater.sv
       - src/frontend/desc64/idma_desc64_reshaper.sv
       - src/frontend/idma_transfer_id_gen.sv
+      - src/frontend/inst32/idma_inst32_top.sv
       - target: snitch_cluster
         files:
           - src/frontend/inst64/idma_inst64_events.sv
