@@ -29,8 +29,8 @@
 ///
 /// Structure: `idma_route_slots` (slot table), `idma_route_realign` (byte lanes of a beat),
 /// `idma_route_tags` (transfers and completion), `idma_route_obi_write` (OBI write port), and
-/// a `spill_register` for AR. This module takes the R beats (one OBI write per cycle) and
-/// connects the parts.
+/// a `spill_register` each for AR and for R, so that no AXI output depends combinationally on an
+/// AXI input. This module takes the R beats (one OBI write per cycle) and connects the parts.
 ///
 /// Limits: AXI read errors are ignored, as without error handling; the AXI ID of the transfer is
 /// replaced by the slot number on AR (and kept on the OBI `aid`); needs
@@ -131,6 +131,13 @@ module idma_route_axi_obi #(
         logic    discard; // write nothing
     } slot_cfg_t;
 
+    /// What the router uses of an R beat (AXI read errors are ignored)
+    typedef struct packed {
+        axi_id_t id;
+        beat_t   data;
+        logic    last;
+    } r_beat_t;
+
     /// One OBI write
     typedef struct packed {
         word_addr_t addr;
@@ -151,6 +158,8 @@ module idma_route_axi_obi #(
     logic            ar_valid_q;
 
     // R beat
+    r_beat_t    r_in, r_q;
+    logic       r_valid_q, r_ready_in;
     slot_t      r_slot;
     slot_cfg_t  r_cfg;
     word_addr_t r_addr;
@@ -213,9 +222,35 @@ module idma_route_axi_obi #(
     );
 
     //--------------------------------------
+    // R register
+    //--------------------------------------
+    // RREADY is the ready_o of this register, which depends on its state only. The beat logic
+    // below decides whether to take a beat from its R valid, last and ID (and the slot that ID
+    // selects); on the AXI port that would be a combinational path from R inputs to RREADY.
+    // Its two entries sustain one beat per cycle.
+    assign r_in = '{
+        id:   axi_id_t'(axi_read_rsp_i.r.id),
+        data: axi_read_rsp_i.r.data,
+        last: axi_read_rsp_i.r.last
+    };
+
+    spill_register #(
+        .T ( r_beat_t )
+    ) i_r_reg (
+        .clk_i      ( clk_i                     ),
+        .rst_ni     ( rst_ni                    ),
+        .valid_i    ( axi_read_rsp_i.r_valid    ),
+        .ready_o    ( r_ready_in                ),
+        .data_i     ( r_in                      ),
+        .valid_o    ( r_valid_q                 ),
+        .ready_i    ( r_ready                   ),
+        .data_o     ( r_q                       )
+    );
+
+    //--------------------------------------
     // Slots
     //--------------------------------------
-    assign r_slot = slot_t'(axi_read_rsp_i.r.id);
+    assign r_slot = slot_t'(r_q.id);
 
     idma_route_slots #(
         .NumSlots ( NumSlots    ),
@@ -239,7 +274,7 @@ module idma_route_axi_obi #(
         .beat_cmask_o ( r_cmask                                   ),
         .beat_used_o  ( r_used                                    ),
         .beat_i       ( beat_hs                                   ),
-        .beat_last_i  ( axi_read_rsp_i.r.last                     ),
+        .beat_last_i  ( r_q.last                                  ),
         .beat_carry_i ( rot_data                                  ),
         .beat_cmask_i ( w1_be                                     ),
         .busy_o       ( slots_busy                                )
@@ -251,9 +286,9 @@ module idma_route_axi_obi #(
     idma_route_realign #(
         .DataWidth ( DataWidth )
     ) i_realign (
-        .data_i       ( axi_read_rsp_i.r.data ),
+        .data_i       ( r_q.data              ),
         .first_i      ( r_first               ),
-        .last_i       ( axi_read_rsp_i.r.last ),
+        .last_i       ( r_q.last              ),
         .delta_i      ( r_cfg.delta           ),
         .offset_i     ( r_cfg.offset          ),
         .tailer_i     ( r_cfg.tailer          ),
@@ -284,16 +319,16 @@ module idma_route_axi_obi #(
     };
 
     assign need_w0 = (w0_be != '0) & ~half_q & ~r_cfg.discard;
-    assign need_w1 = axi_read_rsp_i.r.last & (w1_be != '0) & ~r_cfg.discard;
+    assign need_w1 = r_q.last & (w1_be != '0) & ~r_cfg.discard;
 
     // one write per cycle: a last beat that needs both words is taken in the second cycle
-    // (AXI keeps the beat stable until it is taken); half_q marks w0 as written
+    // (the R register keeps the beat stable until it is taken); half_q marks w0 as written
     always_comb begin : proc_beat
         r_ready   = 1'b0;
         push      = 1'b0;
         push_data = w0;
         half_d    = half_q;
-        if (axi_read_rsp_i.r_valid) begin
+        if (r_valid_q) begin
             if (need_w0) begin
                 push = ~wr_full;
                 if (need_w1) begin
@@ -314,14 +349,14 @@ module idma_route_axi_obi #(
         end
     end
 
-    assign beat_hs   = axi_read_rsp_i.r_valid & r_ready;
-    assign beat_last = beat_hs & axi_read_rsp_i.r.last;
+    assign beat_hs   = r_valid_q & r_ready;
+    assign beat_last = beat_hs & r_q.last;
 
     always_comb begin : proc_axi_read_req
         axi_read_req_o          = '0;
         axi_read_req_o.ar       = ar_q.axi.ar_chan;
         axi_read_req_o.ar_valid = ar_valid_q;
-        axi_read_req_o.r_ready  = r_ready;
+        axi_read_req_o.r_ready  = r_ready_in;
     end
 
     `FF(half_q, half_d, '0, clk_i, rst_ni)
@@ -390,7 +425,7 @@ module idma_route_axi_obi #(
     `ASSERT_INIT(SlotsFitAxiId, SlotWidth <= AxiIdWidth)
     `ASSERT_INIT(SlotsAtLeastTwo, NumSlots >= 2)
     // every R beat carries the ID of a burst in flight
-    `ASSERT(RIdInFlight, axi_read_rsp_i.r_valid |-> (r_slot < NumSlots) && r_used,
+    `ASSERT(RIdInFlight, r_valid_q |-> (r_slot < NumSlots) && r_used,
             clk_i, !rst_ni)
 
 endmodule
