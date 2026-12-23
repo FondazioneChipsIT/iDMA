@@ -6,14 +6,23 @@
 // - Michael Rogenmoser <michaero@iis.ee.ethz.ch>
 // - Thomas Benz <tbenz@iis.ee.ethz.ch>
 
+// Register map of the register-based iDMA frontend (idma_reg<width>_<dims>d).
+//
+// The layout is kept bit-compatible with the former hjson/regtool description:
+// - every 32-bit slice of a transfer register (addresses, length, strides, reps) sits in an
+//   8-byte slot starting at 0xD0, whether the system is 32 or 64 bit wide;
+// - conf.enable_nd is Log2NumDims+1 bits wide with Log2NumDims = floor(log2(NumDims-1));
+// - status/next_id/done_id have NumStreamRegs entries, followed by user_high and user_low.
+
 `ifndef IDMA_REG_REG_RDL
 `define IDMA_REG_REG_RDL
 
 addrmap idma_reg #(
     longint unsigned SysAddrWidth = 32, // Address width
     longint unsigned NumDims = 2, // Number of dimensions available
-    longint unsigned Log2NumDims = 0, // Log2 of NumDims
-    longint unsigned NumProtBits = 3 // Number of protocol bits
+    longint unsigned Log2NumDims = 0, // floor(log2(NumDims-1)), 0 for NumDims <= 2
+    longint unsigned NumProtBits = 3, // Number of protocol bits
+    longint unsigned NumStreamRegs = 2 // Number of status/next_id/done_id entries (streams)
 ) {
     default regwidth = 32;
 
@@ -52,6 +61,9 @@ addrmap idma_reg #(
          } dst_protocol [2*NumProtBits+11+Log2NumDims-1:11+Log2NumDims+NumProtBits] = 0;
     };
 
+    // status, next_id and done_id are external: the frontend answers them combinationally from
+    // the backend state (as the former hwext registers), and holds the next_id read until the
+    // launched transfer is accepted.
     reg status {
         regwidth = 32;
         name = "status";
@@ -68,7 +80,7 @@ addrmap idma_reg #(
         name = "next_id";
         desc = "Next ID, launches transfer, returns 0 if transfer not set up properly.";
         default sw = r;
-        default hw = rw;
+        default hw = w;
         field {
             desc = "Next ID, launches transfer, returns 0 if transfer not set up properly.";
         } next_id [31:0] = 0;
@@ -83,6 +95,15 @@ addrmap idma_reg #(
         field {
             desc = "Get ID of finished transactions.";
         } done_id [31:0] = 0;
+    };
+
+    reg user {
+        desc = "32 bits user field for custom addition";
+        default sw = rw;
+        default hw = r;
+        field {
+            desc = "32 bits user field for custom addition";
+        } user [31:0] = 0;
     };
 
     reg dst_addr {
@@ -146,20 +167,22 @@ addrmap idma_reg #(
     };
 
     regfile dim {
-        dst_stride dst_stride[SysAddrWidth/32];
-        src_stride src_stride[SysAddrWidth/32];
-        reps       reps[SysAddrWidth/32];
+        dst_stride dst_stride[SysAddrWidth/32] @ 0x00;
+        src_stride src_stride[SysAddrWidth/32] @ 0x08;
+        reps       reps[SysAddrWidth/32]       @ 0x10;
         ispresent = NumDims > 1;
     };
 
-             conf     conf;
-    external status   status[16];
-    external next_id  next_id[16];
-    external done_id  done_id[16];
-             dst_addr dst_addr[SysAddrWidth/32] @ 0xD0;
-             src_addr src_addr[SysAddrWidth/32];
-             length   length[SysAddrWidth/32];
-             dim      dim[NumDims-1 | NumDims == 1];
+             conf     conf                        @ 0x00;
+    external status   status[NumStreamRegs];
+    external next_id  next_id[NumStreamRegs];
+    external done_id  done_id[NumStreamRegs];
+             user     user_high;
+             user     user_low;
+             dst_addr dst_addr[SysAddrWidth/32]   @ 0xD0;
+             src_addr src_addr[SysAddrWidth/32]   @ 0xD8;
+             length   length[SysAddrWidth/32]     @ 0xE0;
+             dim      dim[NumDims-1 | NumDims == 1] @ 0xE8 += 0x18;
 };
 
-`endif // IDMA_REG_RDL
+`endif // IDMA_REG_REG_RDL

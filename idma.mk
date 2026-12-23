@@ -41,9 +41,7 @@ IDMA_FE_IDS      := $(IDMA_BASE_FE_IDS) $(IDMA_ADD_FE_IDS)
 
 # iDMA paths
 IDMA_ROOT     ?= $(shell $(BENDER) path idma)
-IDMA_REG_DIR  := $(shell $(BENDER) path register_interface)
 IDMA_CC_DIR   := $(shell $(BENDER) path common_cells)
-IDMA_REGTOOL  ?= $(IDMA_REG_DIR)/vendor/lowrisc_opentitan/util/regtool.py
 IDMA_UTIL_DIR := $(IDMA_ROOT)/util
 IDMA_RTL_DIR  := $(IDMA_ROOT)/target/rtl
 
@@ -111,7 +109,7 @@ IDMA_RTL_FILES  := $(IDMA_RTL_DIR)/idma_transport_layer \
 IDMA_VSIM_DIR   := $(IDMA_ROOT)/target/sim/vsim
 
 define idma_gen
-	$(PYTHON) $(IDMA_GEN) --entity $1 --tpl $2 --db $3 --ids $4 --fids $5 > $6
+	$(PYTHON) $(IDMA_GEN) --entity $1 --tpl $2 --db $3 --ids $4 --fids $5 $(if $7,--cpuif $7) > $6
 endef
 
 $(IDMA_RTL_DIR)/idma_transport_layer_%.sv: $(IDMA_GEN) $(IDMA_GEN_SRC) $(IDMA_ROOT)/src/backend/tpl/idma_transport_layer.sv.tpl $(IDMA_DB_FILES)
@@ -164,47 +162,63 @@ IDMA_FE_DIR      := $(IDMA_ROOT)/src/frontend
 IDMA_FE_REGS     := desc64
 IDMA_FE_REGS     += $(IDMA_FE_IDS)
 
+# Config bus of the register frontend (idma_reg*d), see src/frontend/reg/README.md:
+#  - reg (default): register_interface reg_bus slave port
+#  - obi:           OBI slave port
+# The PeakRDL block is always generated with the passthrough CPUIF; the wrapper adds the bus glue.
+IDMA_REG_CPUIF     ?= reg
+IDMA_REG_RDL_CPUIF := passthrough
+ifeq ($(filter reg obi,$(IDMA_REG_CPUIF)),)
+$(error IDMA_REG_CPUIF must be 'reg' or 'obi', got '$(IDMA_REG_CPUIF)')
+endif
+
+# Number of status/next_id/done_id register slots (streams) in the register map
+IDMA_REG_NUM_STREAMS ?= 2
+
+# Regenerate the register frontends when the config-bus choice changes (stamp rewritten on change)
+IDMA_REG_CFG_STAMP := $(IDMA_RTL_DIR)/.idma_reg_cfg
+IDMA_REG_CFG       := $(IDMA_REG_CPUIF) $(IDMA_REG_NUM_STREAMS)
+$(shell mkdir -p $(IDMA_RTL_DIR); [ "$$(cat $(IDMA_REG_CFG_STAMP) 2>/dev/null)" = "$(IDMA_REG_CFG)" ] || echo "$(IDMA_REG_CFG)" > $(IDMA_REG_CFG_STAMP))
 
 regwidth = $(word 1,$(subst _, ,$1))
 dimension = $(word 2,$(subst _, ,$1))
-log2dimension = $(shell echo $$(( $$( echo "obase=2;$$(($(1)-1))" | bc | wc -c ) - 1 )) )
+# floor(log2(NumDims-1)), 0 for NumDims <= 2: keeps the legacy conf.enable_nd field width
+log2dimension = $(shell $(PYTHON) -c "import math; print(int(math.log2($(1)-1)) if $(1) > 2 else 0)")
+reg_rdl_params = -P SysAddrWidth=$(call regwidth,$1) \
+	  -P NumDims=$(call dimension,$1) \
+	  -P Log2NumDims=$(call log2dimension,$(call dimension,$1)) \
+	  -P NumStreamRegs=$(IDMA_REG_NUM_STREAMS)
 
-$(IDMA_RTL_DIR)/idma_reg%d_reg_pkg.sv $(IDMA_RTL_DIR)/idma_reg%d_reg_top.sv $(IDMA_RTL_DIR)/idma_reg%d_addrmap_pkg.sv:
+$(IDMA_RTL_DIR)/idma_reg%d_reg_pkg.sv $(IDMA_RTL_DIR)/idma_reg%d_reg_top.sv $(IDMA_RTL_DIR)/idma_reg%d_addrmap_pkg.sv: $(IDMA_FE_DIR)/reg/idma_reg.rdl $(IDMA_REG_CFG_STAMP)
 	$(PEAKRDL) regblock $(IDMA_FE_DIR)/reg/idma_reg.rdl -o $(IDMA_RTL_DIR) \
-	  --default-reset arst_n --cpuif apb4-flat \
+	  --default-reset arst_n --cpuif $(IDMA_REG_RDL_CPUIF) --err-if-bad-addr \
 	  --module-name idma_reg$*d_reg_top \
-	  --package idma_reg$*d_reg_pkg \
-	  -P SysAddrWidth=$(call regwidth,$*) \
-	  -P NumDims=$(call dimension,$*) \
-	  -P Log2NumDims=$(call log2dimension,$(call dimension,$*))
+	  --package-name idma_reg$*d_reg_pkg \
+	  $(call reg_rdl_params,$*)
 	$(PEAKRDL) raw-header $(IDMA_FE_DIR)/reg/idma_reg.rdl \
 	  --format svpkg \
 	  -o $(IDMA_RTL_DIR)/idma_reg$*d_addrmap_pkg.sv \
 	  --base_name idma_reg$*d \
 	  --license_str="Copyright 2025 ETH Zurich and University of Bologna.\nSolderpad Hardware License, Version 0.51, see LICENSE for details.\nSPDX-License-Identifier: SHL-0.51" \
-	  -P SysAddrWidth=$(call regwidth,$*) \
-	  -P NumDims=$(call dimension,$*) \
-	  -P Log2NumDims=$(call log2dimension,$(call dimension,$*))
+	  $(call reg_rdl_params,$*)
 
-$(IDMA_RTL_DIR)/idma_desc64_reg_pkg.sv $(IDMA_RTL_DIR)/idma_desc64_reg_top.sv $(IDMA_RTL_DIR)/idma_desc64_addrmap_pkg.sv:
+$(IDMA_RTL_DIR)/idma_desc64_reg_pkg.sv $(IDMA_RTL_DIR)/idma_desc64_reg_top.sv $(IDMA_RTL_DIR)/idma_desc64_addrmap_pkg.sv: $(IDMA_FE_DIR)/desc64/idma_desc64_reg.rdl
 	$(PEAKRDL) regblock $(IDMA_FE_DIR)/desc64/idma_desc64_reg.rdl -o $(IDMA_RTL_DIR) \
 	  --default-reset arst_n --cpuif apb4-flat \
 	  --module-name idma_desc64_reg_top \
-	  --package idma_desc64_reg_pkg
+	  --package-name idma_desc64_reg_pkg
 	$(PEAKRDL) raw-header $(IDMA_FE_DIR)/desc64/idma_desc64_reg.rdl \
 	  --format svpkg \
 	  -o $(IDMA_RTL_DIR)/idma_desc64_addrmap_pkg.sv \
 	  --base_name idma_desc64 \
 	  --license_str="Copyright 2025 ETH Zurich and University of Bologna.\nSolderpad Hardware License, Version 0.51, see LICENSE for details.\nSPDX-License-Identifier: SHL-0.51"
 
-$(IDMA_RTL_DIR)/idma_%_top.sv: $(IDMA_GEN) $(IDMA_FE_DIR)/reg/tpl/idma_reg.sv.tpl
-	$(call idma_gen,reg_top,$(IDMA_FE_DIR)/reg/tpl/idma_reg.sv.tpl,,,$*,$@)
+$(IDMA_RTL_DIR)/idma_%_top.sv: $(IDMA_GEN) $(IDMA_FE_DIR)/reg/tpl/idma_reg.sv.tpl $(IDMA_REG_CFG_STAMP)
+	$(call idma_gen,reg_top,$(IDMA_FE_DIR)/reg/tpl/idma_reg.sv.tpl,,,$*,$@,$(IDMA_REG_CPUIF))
 
 $(IDMA_HTML_DIR)/regs/idma_reg%d_reg/index.html:
 	$(PEAKRDL) html $(IDMA_FE_DIR)/reg/idma_reg.rdl -o $(IDMA_HTML_DIR)/regs/idma_reg$*d_reg \
-	  -P SysAddrWidth=$(call regwidth,$*) \
-	  -P NumDims=$(call dimension,$*) \
-	  -P Log2NumDims=$(call log2dimension,$(call dimension,$*))
+	  $(call reg_rdl_params,$*)
 
 $(IDMA_HTML_DIR)/regs/idma_desc64_reg/index.html:
 	$(PEAKRDL) html $(IDMA_FE_DIR)/desc64/idma_desc64_reg.rdl -o $(IDMA_HTML_DIR)/regs/idma_desc64_reg
@@ -213,8 +227,9 @@ idma_reg_clean:
 	rm -rf $(IDMA_HTML_DIR)/regs
 	rm -f  $(IDMA_RTL_DIR)/*_reg_top.sv
 	rm -f  $(IDMA_RTL_DIR)/*_reg_pkg.sv
+	rm -f  $(IDMA_RTL_DIR)/*_addrmap_pkg.sv
 	rm -f  $(IDMA_RTL_DIR)/Bender.yml
-	rm -f  $(IDMA_REG_CUST_ALL)
+	rm -f  $(IDMA_REG_CFG_STAMP)
 
 # assemble the required files
 IDMA_RTL_ALL     += $(foreach Y,$(IDMA_FE_REGS),$(IDMA_RTL_DIR)/idma_$Y_reg_pkg.sv)
@@ -493,7 +508,7 @@ idma_doc_all: idma_spinx_doc
 
 idma_pickle_all: $(IDMA_PICKLE_ALL)
 
-idma_hw_all: $(IDMA_FULL_RTL) $(IDMA_INCLUDE_ALL) $(IDMA_FULL_TB) $(IDMA_HJSON_ALL) $(IDMA_WAVE_ALL)
+idma_hw_all: $(IDMA_FULL_RTL) $(IDMA_INCLUDE_ALL) $(IDMA_FULL_TB) $(IDMA_WAVE_ALL)
 
 idma_sim_all: $(IDMA_VCS_DIR)/compile.sh $(IDMA_VSIM_DIR)/compile.tcl
 
