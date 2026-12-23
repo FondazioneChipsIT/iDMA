@@ -4,7 +4,7 @@
 
 // Register files with the full widths: every field as wide as the word of its
 // frontend (32 bits for reg32_*, 64 for reg64_*), user registers present.
-// Select it with IDMA_FE_PLATFORM=generic.
+// The default configuration: IDMA_FE_PLATFORM ?= generic in idma.mk.
 //
 // A platform file has one entry per frontend ID (reg<word>_<dims>d), with any
 // of these keys, widths in bits; a key left out keeps the value below.

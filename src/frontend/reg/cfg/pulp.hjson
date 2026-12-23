@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: SHL-0.51
 
 // Register files of the PULP cluster (idma_inst32_top, frontend reg32_3d).
-// The default configuration: IDMA_FE_PLATFORM ?= pulp in idma.mk.
+// Select it with IDMA_FE_PLATFORM=pulp (the default is generic.hjson).
 //
 // Widths in bits, see generic.hjson for the keys and their defaults. A
 // frontend not listed here gets the defaults.
