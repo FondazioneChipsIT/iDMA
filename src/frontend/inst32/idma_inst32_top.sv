@@ -15,6 +15,7 @@
 `include "axi/typedef.svh"
 `include "obi/typedef.svh"
 `include "idma/typedef.svh"
+`include "idma/guard.svh"
 `include "register_interface/typedef.svh"
 
 `define MY_MAX(a, b) (a > b ? a : b)
@@ -33,7 +34,8 @@ module idma_inst32_top #(
   parameter int unsigned IDMA_BURST_LENGTH      = 5,
   parameter type         axi_req_t              = logic,
   parameter type         axi_resp_t             = logic,
-  // bidirectional streams: range 1 to 8
+  // bidirectional streams: only 1 is supported (the register file has one next_id register per
+  // stream direction, and tcdm_master has 4 ports)
   parameter int unsigned NUM_BIDIR_STREAMS      = 1,
   parameter int unsigned NB_OUTSND_BURSTS       = 8,
   // queue depth per stream
@@ -73,6 +75,15 @@ module idma_inst32_top #(
   localparam int unsigned NumRegs = NB_CORES + NB_PE_PORTS;
   localparam int unsigned NumStreams = 32'd2 * NUM_BIDIR_STREAMS;
   localparam int unsigned StreamWidth = cf_math_pkg::idx_width(NumStreams);
+
+  `IDMA_NONSYNTH_BLOCK(
+  initial begin : proc_assert_params
+    num_bidir_streams : assert (NUM_BIDIR_STREAMS == 1) else
+      $fatal(1, "Parameter NUM_BIDIR_STREAMS has to be 1!");
+    num_tcdm_ports : assert (NB_TCDM_PORTS_PER_STRM * NUM_BIDIR_STREAMS <= 4) else
+      $fatal(1, "The streams need more TCDM ports than the 4 of tcdm_master!");
+  end
+  )
 
   // CORE --> MCHAN CTRL INTERFACE BUS SIGNALS
   logic [NumRegs-1:0][ DATA_WIDTH-1:0] config_wdata;

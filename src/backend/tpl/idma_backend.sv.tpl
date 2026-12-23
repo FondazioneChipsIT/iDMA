@@ -891,7 +891,9 @@ _rsp_t ${protocol}_write_rsp_i,
             (~busy_o.r_leg_busy & ~busy_o.w_leg_busy & ~tl_r_dp_busy & ~tl_w_dp_busy &
              ~tl_buffer_busy & ~w_last_valid);
 
-        // zero-length transfers never reach the legalizer: they do not wait
+        // a zero-length transfer does not wait for the path to drain: it is rejected before the
+        // legalizer (RejectZeroTransfers, required with RouteReadsById), so its acceptance never
+        // flips route_mode_q
         assign route_wait  = (idma_req_i.length != '0) & (req_route != route_mode_q) & ~path_idle;
         assign leg_valid   = req_valid & ~route_wait;
         assign req_ready_o = leg_ready & ~route_wait;
@@ -1241,9 +1243,9 @@ w_req.decouple_aw || (w_req.w_dp_req.dst_protocol inside {\
         tf_len_width_max : assert(TFLenWidth <= AddrWidth) else
             $fatal(1, "Parameter TFLenWidth has to be <= AddrWidth!");
 % if route_capable:
-        route_reads_by_id : assert(!RouteReadsById || (HardwareLegalizer &&
+        route_reads_by_id : assert(!RouteReadsById || (HardwareLegalizer && RejectZeroTransfers &&
             ErrorCap == idma_pkg::NO_ERROR_HANDLING && $clog2(NumAxInFlight) <= AxiIdWidth)) else
-            $fatal(1, "RouteReadsById needs HardwareLegalizer, no error handling and $clog2(NumAxInFlight) <= AxiIdWidth!");
+            $fatal(1, "RouteReadsById needs HardwareLegalizer, RejectZeroTransfers, no error handling and $clog2(NumAxInFlight) <= AxiIdWidth!");
 % else:
         route_reads_by_id : assert(!RouteReadsById) else
             $fatal(1, "RouteReadsById needs an AXI read and an OBI write port!");
