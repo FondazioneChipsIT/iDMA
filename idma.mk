@@ -38,8 +38,9 @@ IDMA_BASE_FE_IDS := reg32_3d reg64_2d reg64_1d
 
 # platform of the register files: the widths of their fields and whether the
 # user registers exist, from src/frontend/reg/cfg/$(IDMA_FE_PLATFORM).hjson
-# (pulp: the PULP cluster; generic: full widths, user registers)
-IDMA_FE_PLATFORM ?= pulp
+# (generic, the default: full widths, user registers; pulp: the PULP cluster,
+# which a PULP platform selects with IDMA_FE_PLATFORM=pulp)
+IDMA_FE_PLATFORM ?= generic
 IDMA_ADD_FE_IDS  ?=
 IDMA_FE_IDS      := $(IDMA_BASE_FE_IDS) $(IDMA_ADD_FE_IDS)
 
