@@ -29,7 +29,7 @@
 ///
 /// Structure: `idma_route_slots` (slot table), `idma_route_realign` (byte lanes of a beat),
 /// `idma_route_tags` (transfers and completion), `idma_route_obi_write` (OBI write port), and
-/// a `stream_register` for AR. This module takes the R beats (one OBI write per cycle) and
+/// a `spill_register` for AR. This module takes the R beats (one OBI write per cycle) and
 /// connects the parts.
 ///
 /// Limits: AXI read errors are ignored, as without error handling; the AXI ID of the transfer is
@@ -195,10 +195,10 @@ module idma_route_axi_obi #(
         ar_in.axi.ar_chan.id  = axi_id_t'(free_slot);
     end
 
-    // A spill register, not a stream_register: its ready_o depends on its state only. With a
-    // stream_register (ready_o = ready_i | ~valid_o), AR ready reached ready_o, and through the
-    // legalizer and the AR fall-through register of the backend, AR valid and AR payload. Two
-    // entries keep one AR per cycle.
+    // AR register. Its ready_o depends on its state only, not on AR ready: this cuts the
+    // combinational path that would otherwise run from AR ready, through the legalizer and the
+    // AR fall-through register of the backend, back to AR valid and the AR payload. Its two
+    // entries sustain one AR per cycle.
     spill_register #(
         .T ( read_meta_chan_t )
     ) i_ar_reg (
